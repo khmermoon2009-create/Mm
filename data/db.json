@@ -1,1 +1,228 @@
-
+{
+  "settings": {
+    "maintenance": false,
+    "registrationOpen": true,
+    "downloadsEnabled": true,
+    "adminPanelEnabled": true,
+    "announcement": "",
+    "logoText": "LMOD-FREE",
+    "heroTitle": "Download The Best Game Mods Instantly",
+    "heroSubtitle": "Discover, download, and manage verified .zip game mod packages for your favorite titles.",
+    "loaderTitle": "Welcome to LMOD-FREE",
+    "loaderSubtitle": "Your premium destination for game mods & .zip packages",
+    "loaderImage": "https://cdn-icons-png.flaticon.com/512/2666/2666505.png",
+    "safePromise": "Every mod on LMOD-FREE is made or reviewed by Loch's team before it goes online. They are safe to use: no virus, no malware, no spyware, and nothing that steals your data. Our mods never ask for your passwords, your bank details or any payment.",
+    "safeRules": "Download only from this website or our official Telegram channels.\nNever type your game, Google or Telegram password into a mod menu.\nDon't download \"the same mod\" from random links or videos.\nUse mods in online games at your own risk. A game can ban accounts.",
+    "categories": [
+      {
+        "id": "action",
+        "name": "Action",
+        "icon": "fa-bolt"
+      },
+      {
+        "id": "racing",
+        "name": "Racing",
+        "icon": "fa-car"
+      },
+      {
+        "id": "rpg",
+        "name": "RPG / Fantasy",
+        "icon": "fa-dragon"
+      }
+    ],
+    "communityLinks": [
+      {
+        "id": "1",
+        "name": "Mods Channel",
+        "url": "https://t.me/ChiefMods",
+        "icon": "fa-telegram",
+        "color": "#229ED9",
+        "image": ""
+      },
+      {
+        "id": "2",
+        "name": "YouTube Showcase",
+        "url": "https://youtube.com/@lmod",
+        "icon": "fa-youtube",
+        "color": "#ff0000",
+        "image": ""
+      }
+    ]
+  },
+  "mods": [
+    {
+      "id": 1796063858704,
+      "title": "Sandbox Ultimate Menu v2.4",
+      "game": "Dude Theft Wars",
+      "category": "action",
+      "desc": "Complete floating mod menu packaged as a verified .zip archive with custom configs, 120 FPS unlocker, and sandbox vehicle spawner.",
+      "img": "https://images.unsplash.com/photo-1542751371-adc38448a05e?auto=format&fit=crop&w=900&q=80",
+      "images": [
+        "https://images.unsplash.com/photo-1542751371-adc38448a05e?auto=format&fit=crop&w=900&q=80",
+        "https://images.unsplash.com/photo-1511512578047-dfb367046420?auto=format&fit=crop&w=900&q=80"
+      ],
+      "author": "Loch",
+      "version": "2.4",
+      "size": "515 B",
+      "badge": "FEATURED",
+      "features": [
+        "Direct verified .zip archive download",
+        "120 FPS performance preset included",
+        "Custom vehicle & item spawner config",
+        "Zero root required"
+      ],
+      "youtubeUrl": "",
+      "downloadUrl": "/api/mods/1796063858704/download",
+      "zipFile": {
+        "storedName": "seed-lmod-sandbox-menu-v2.zip",
+        "originalName": "DudeTheftWars_LMOD_v2.4.zip",
+        "sizeBytes": 515,
+        "sizeFormatted": "515 B",
+        "entryCount": 3,
+        "entriesPreview": [
+          "README.txt",
+          "config/mod_settings.json",
+          "scripts/loader.lua"
+        ],
+        "uploadedAt": 1796063858704
+      }
+    },
+    {
+      "id": 1796062058704,
+      "title": "PULA V8.3 MOD MENU V1",
+      "game": "PULA",
+      "category": "action",
+      "desc": "Theres Alot Features I Can't Write All So Test Your Self",
+      "img": "https://images.unsplash.com/photo-1614680376573-df3480f0c6ff?q=80&w=600&auto=format&fit=crop",
+      "images": [
+        "https://images.unsplash.com/photo-1614680376573-df3480f0c6ff?q=80&w=600&auto=format&fit=crop",
+        "https://images.unsplash.com/photo-1542751371-adc38448a05e?q=80&w=600&auto=format&fit=crop",
+        "https://images.unsplash.com/photo-1552820728-8b83bb6b773f?q=80&w=600&auto=format&fit=crop"
+      ],
+      "author": "Loch",
+      "version": "8.3",
+      "size": "15MB",
+      "badge": "TRENDING",
+      "features": [
+        "ONE-TAP MAP TELEPORT — tap anywhere on the map, you're there.",
+        "SKY PRISON — lift the entire city into the air.",
+        "STATUE MODE — freeze every enemy mid-step"
+      ],
+      "youtubeUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      "downloadUrl": "https://www.mediafire.com/file/no7zoqag9ssefpy/PULA_V8.3_MOD_MENU_V1.apk/file",
+      "zipFile": null
+    }
+  ],
+  "stats": {
+    "visits": 146,
+    "global_downloads": 86,
+    "global_loves": 34,
+    "global_ratings": 29,
+    "total_users": 4,
+    "mods": {
+      "1796063858704": {
+        "downloads": 54,
+        "loves": 21,
+        "ratings": 18
+      },
+      "1796062058704": {
+        "downloads": 32,
+        "loves": 13,
+        "ratings": 11
+      }
+    },
+    "logs": [
+      {
+        "type": "login",
+        "time": "8:01:02 PM",
+        "msg": "Owner account claimed (owner@lmod.local)"
+      },
+      {
+        "type": "visit",
+        "time": "8:01:00 PM",
+        "msg": "Guest visited LMOD-FREE"
+      },
+      {
+        "type": "visit",
+        "time": "8:00:08 PM",
+        "msg": "Guest visited LMOD-FREE"
+      },
+      {
+        "type": "visit",
+        "time": "7:59:37 PM",
+        "msg": "Guest visited LMOD-FREE"
+      },
+      {
+        "type": "upload",
+        "time": "7:38:40 PM",
+        "msg": "Published \"Render E2E Test Mod\" with .zip (seed-lmod-sandbox-menu-v2.zip)"
+      },
+      {
+        "type": "upload",
+        "time": "7:38:40 PM",
+        "msg": "Uploaded .zip package: seed-lmod-sandbox-menu-v2.zip (515 B)"
+      },
+      {
+        "type": "login",
+        "time": "7:38:25 PM",
+        "msg": "Owner account claimed (owner@lmod.local)"
+      },
+      {
+        "type": "visit",
+        "time": "7:37:46 PM",
+        "msg": "Guest visited LMOD-FREE"
+      },
+      {
+        "type": "upload",
+        "time": "6:37:38 PM",
+        "msg": "Uploaded DudeTheftWars_LMOD_v2.4.zip package"
+      }
+    ]
+  },
+  "users": [
+    {
+      "id": "5b48f4c0-4971-402a-b7d8-b1278e765a47",
+      "deviceId": "DesktopPC-1796068860493",
+      "name": "Guest-Deskt",
+      "country": "US",
+      "device": "Desktop PC",
+      "version": "Linux",
+      "online": true,
+      "isBlocked": false,
+      "lastSeen": 1796068860497
+    },
+    {
+      "id": "ecf0e1a7-ca25-445c-b4bf-acc7725a1506",
+      "deviceId": "DesktopPC-1796068808249",
+      "name": "Guest-Deskt",
+      "country": "US",
+      "device": "Desktop PC",
+      "version": "Linux",
+      "online": true,
+      "isBlocked": false,
+      "lastSeen": 1796068808253
+    },
+    {
+      "id": "4f43b8ca-78bf-43c8-b896-9a967b632157",
+      "deviceId": "DesktopPC-1796068777082",
+      "name": "Guest-Deskt",
+      "country": "US",
+      "device": "Desktop PC",
+      "version": "Linux",
+      "online": true,
+      "isBlocked": false,
+      "lastSeen": 1796068777104
+    },
+    {
+      "id": "93ecebd9-d956-42dc-916e-1f1ca10620d2",
+      "deviceId": "DesktopPC-1796067466880",
+      "name": "Guest-Deskt",
+      "country": "US",
+      "device": "Desktop PC",
+      "version": "Linux",
+      "online": true,
+      "isBlocked": false,
+      "lastSeen": 1796067466902
+    }
+  ]
+}
