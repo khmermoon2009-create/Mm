@@ -1,0 +1,1408 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import { GridFSBucket, MongoClient } from 'mongodb';
+import type { Collection, Db } from 'mongodb';
+import multer from 'multer';
+import { createServer as createViteServer } from 'vite';
+import type {
+  CommunityLink,
+  ModItem,
+  SiteSettings,
+  StatsData,
+  UserDevice,
+  ZipPackageMeta,
+} from './src/types/mod.ts';
+import {
+  buildZipArchive,
+  formatFileSize,
+  inspectZipCentralDirectory,
+  isSafeHttpUrl,
+  isZipMagicBytes,
+  sanitizeZipFilename,
+  validateModInput,
+} from './src/utils/modUtils.ts';
+import type { ZipBuildEntry } from './src/utils/modUtils.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const ROOT_DIR = process.cwd();
+const DATA_DIR = path.resolve(ROOT_DIR, 'data');
+const UPLOADS_DIR = process.env.UPLOADS_DIR
+  ? path.resolve(process.env.UPLOADS_DIR)
+  : path.resolve(ROOT_DIR, 'uploads');
+const DB_PATH = path.resolve(DATA_DIR, 'db.json');
+const CREDENTIALS_PATH = path.resolve(DATA_DIR, 'credentials.json');
+const LEGACY_ADMIN_PATH = path.resolve(DATA_DIR, 'admin.json');
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+type AuthRole = 'admin' | 'owner';
+
+interface CredentialRecord {
+  email: string;
+  salt: string;
+  passwordHash: string;
+  createdAt: number;
+}
+
+interface CredentialsFile {
+  admin?: CredentialRecord;
+  owner?: CredentialRecord;
+}
+
+interface DatabaseSchema {
+  settings: SiteSettings;
+  mods: ModItem[];
+  stats: StatsData;
+  users: UserDevice[];
+}
+
+interface SessionPayload {
+  jti: string;
+  email: string;
+  role: AuthRole;
+  exp: number;
+}
+
+const TOKEN_SECRET =
+  process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length > 0
+    ? process.env.JWT_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex');
+
+const revokedTokens = new Set<string>();
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+let mongoClient: MongoClient | null = null;
+let mongoDb: Db | null = null;
+let mongoStateColl: Collection<{ _id: string; data: DatabaseSchema }> | null = null;
+let mongoCredsColl: Collection<{ _id: string; data: CredentialsFile }> | null = null;
+let mongoGridFs: GridFSBucket | null = null;
+let dbBackend: 'mongodb' | 'local' = 'local';
+
+function createInitialDatabase(): DatabaseSchema {
+  const now = Date.now();
+  const sampleStoredName = 'seed-lmod-sandbox-menu-v2.zip';
+  const sampleZipPath = path.resolve(UPLOADS_DIR, sampleStoredName);
+
+  const encoder = new TextEncoder();
+  const sampleZipUint8 = buildZipArchive([
+    {
+      name: 'README.txt',
+      data: encoder.encode('LMOD-FREE Verified Mod Package\nVersion: 2.4\nAuthor: Loch\n'),
+    },
+    {
+      name: 'config/mod_settings.json',
+      data: encoder.encode('{"godMode":true,"unlimitedAmmo":true,"fpsUnlock":120}\n'),
+    },
+    {
+      name: 'scripts/loader.lua',
+      data: encoder.encode('-- LMOD-FREE Package Entry\nprint("Loaded safely")\n'),
+    },
+  ]);
+  const sampleZipBuf = Buffer.from(sampleZipUint8);
+
+  if (!fs.existsSync(sampleZipPath)) {
+    fs.writeFileSync(sampleZipPath, sampleZipBuf);
+  }
+
+  const zipMeta: ZipPackageMeta = {
+    storedName: sampleStoredName,
+    originalName: 'DudeTheftWars_LMOD_v2.4.zip',
+    sizeBytes: sampleZipBuf.length,
+    sizeFormatted: formatFileSize(sampleZipBuf.length),
+    entryCount: 3,
+    entriesPreview: ['README.txt', 'config/mod_settings.json', 'scripts/loader.lua'],
+    uploadedAt: now - 3600_000,
+  };
+
+  return {
+    settings: {
+      maintenance: false,
+      registrationOpen: true,
+      downloadsEnabled: true,
+      adminPanelEnabled: true,
+      announcement: '',
+      logoText: 'LMOD-FREE',
+      heroTitle: 'Download The Best Game Mods Instantly',
+      heroSubtitle:
+        'Discover, download, and manage verified .zip game mod packages for your favorite titles.',
+      loaderTitle: 'Welcome to LMOD-FREE',
+      loaderSubtitle: 'Your premium destination for game mods & .zip packages',
+      loaderImage: 'https://cdn-icons-png.flaticon.com/512/2666/2666505.png',
+      safePromise:
+        "Every mod on LMOD-FREE is made or reviewed by Loch's team before it goes online. They are safe to use: no virus, no malware, no spyware, and nothing that steals your data. Our mods never ask for your passwords, your bank details or any payment.",
+      safeRules:
+        'Download only from this website or our official Telegram channels.\nNever type your game, Google or Telegram password into a mod menu.\nDon\'t download "the same mod" from random links or videos.\nUse mods in online games at your own risk. A game can ban accounts.',
+      categories: [
+        { id: 'action', name: 'Action', icon: 'fa-bolt' },
+        { id: 'racing', name: 'Racing', icon: 'fa-car' },
+        { id: 'rpg', name: 'RPG / Fantasy', icon: 'fa-dragon' },
+      ],
+      communityLinks: [
+        {
+          id: '1',
+          name: 'Mods Channel',
+          url: 'https://t.me/ChiefMods',
+          icon: 'fa-telegram',
+          color: '#229ED9',
+          image: '',
+        },
+        {
+          id: '2',
+          name: 'YouTube Showcase',
+          url: 'https://youtube.com/@lmod',
+          icon: 'fa-youtube',
+          color: '#ff0000',
+          image: '',
+        },
+      ],
+    },
+    mods: [
+      {
+        id: now - 3600_000,
+        title: 'Sandbox Ultimate Menu v2.4',
+        game: 'Dude Theft Wars',
+        category: 'action',
+        desc: 'Complete floating mod menu packaged as a verified .zip archive with custom configs, 120 FPS unlocker, and sandbox vehicle spawner.',
+        img: 'https://images.unsplash.com/photo-1542751371-adc38448a05e?auto=format&fit=crop&w=900&q=80',
+        images: [
+          'https://images.unsplash.com/photo-1542751371-adc38448a05e?auto=format&fit=crop&w=900&q=80',
+          'https://images.unsplash.com/photo-1511512578047-dfb367046420?auto=format&fit=crop&w=900&q=80',
+        ],
+        author: 'Loch',
+        version: '2.4',
+        size: zipMeta.sizeFormatted,
+        badge: 'FEATURED',
+        features: [
+          'Direct verified .zip archive download',
+          '120 FPS performance preset included',
+          'Custom vehicle & item spawner config',
+          'Zero root required',
+        ],
+        youtubeUrl: '',
+        downloadUrl: `/api/mods/${now - 3600_000}/download`,
+        zipFile: zipMeta,
+      },
+      {
+        id: now - 5400_000,
+        title: 'PULA V8.3 MOD MENU V1',
+        game: 'PULA',
+        category: 'action',
+        desc: "Theres Alot Features I Can't Write All So Test Your Self",
+        img: 'https://images.unsplash.com/photo-1614680376573-df3480f0c6ff?q=80&w=600&auto=format&fit=crop',
+        images: [
+          'https://images.unsplash.com/photo-1614680376573-df3480f0c6ff?q=80&w=600&auto=format&fit=crop',
+          'https://images.unsplash.com/photo-1542751371-adc38448a05e?q=80&w=600&auto=format&fit=crop',
+          'https://images.unsplash.com/photo-1552820728-8b83bb6b773f?q=80&w=600&auto=format&fit=crop',
+        ],
+        author: 'Loch',
+        version: '8.3',
+        size: '15MB',
+        badge: 'TRENDING',
+        features: [
+          "ONE-TAP MAP TELEPORT — tap anywhere on the map, you're there.",
+          'SKY PRISON — lift the entire city into the air.',
+          'STATUE MODE — freeze every enemy mid-step',
+        ],
+        youtubeUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        downloadUrl:
+          'https://www.mediafire.com/file/no7zoqag9ssefpy/PULA_V8.3_MOD_MENU_V1.apk/file',
+        zipFile: null,
+      },
+    ],
+    stats: {
+      visits: 142,
+      global_downloads: 86,
+      global_loves: 34,
+      global_ratings: 29,
+      total_users: 0,
+      mods: {
+        [String(now - 3600_000)]: { downloads: 54, loves: 21, ratings: 18 },
+        [String(now - 5400_000)]: { downloads: 32, loves: 13, ratings: 11 },
+      },
+      logs: [
+        {
+          type: 'upload',
+          time: new Date(now - 3600_000).toLocaleTimeString(),
+          msg: 'Uploaded DudeTheftWars_LMOD_v2.4.zip package',
+        },
+      ],
+    },
+    users: [],
+  };
+}
+
+function loadLocalDb(): DatabaseSchema {
+  if (!fs.existsSync(DB_PATH)) {
+    const seeded = createInitialDatabase();
+    fs.writeFileSync(DB_PATH, JSON.stringify(seeded, null, 2));
+    return seeded;
+  }
+  try {
+    const raw = fs.readFileSync(DB_PATH, 'utf-8');
+    return JSON.parse(raw) as DatabaseSchema;
+  } catch {
+    const seeded = createInitialDatabase();
+    fs.writeFileSync(DB_PATH, JSON.stringify(seeded, null, 2));
+    return seeded;
+  }
+}
+
+let db: DatabaseSchema = loadLocalDb();
+
+async function initMongoIfConfigured(): Promise<void> {
+  const uri = process.env.MONGODB_URI?.trim();
+  if (!uri) return;
+
+  try {
+    mongoClient = new MongoClient(uri, { serverSelectionTimeoutMS: 6000 });
+    await mongoClient.connect();
+    mongoDb = mongoClient.db('gm_mod');
+    mongoStateColl = mongoDb.collection<{ _id: string; data: DatabaseSchema }>('lmod_state');
+    mongoCredsColl = mongoDb.collection<{ _id: string; data: CredentialsFile }>('lmod_creds');
+    mongoGridFs = new GridFSBucket(mongoDb, { bucketName: 'zips' });
+
+    const existingState = await mongoStateColl.findOne({ _id: 'global' });
+    if (existingState?.data) {
+      db = existingState.data;
+    } else {
+      await mongoStateColl.updateOne(
+        { _id: 'global' },
+        { $set: { data: db } },
+        { upsert: true }
+      );
+    }
+
+    // Sync local credentials into Mongo if Mongo has none yet
+    const existingCreds = await mongoCredsColl.findOne({ _id: 'auth' });
+    const localCreds = loadCredentialsFile();
+    if (!existingCreds && (localCreds.admin || localCreds.owner)) {
+      await mongoCredsColl.updateOne(
+        { _id: 'auth' },
+        { $set: { data: localCreds } },
+        { upsert: true }
+      );
+    } else if (existingCreds?.data) {
+      fs.writeFileSync(CREDENTIALS_PATH, JSON.stringify(existingCreds.data, null, 2));
+    }
+
+    dbBackend = 'mongodb';
+    console.log('LMOD-FREE connected to MongoDB Atlas (Render production mode).');
+  } catch (err) {
+    console.warn('MongoDB unavailable, continuing with local JSON store:', err instanceof Error ? err.message : err);
+    dbBackend = 'local';
+  }
+}
+
+function saveDb() {
+  fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
+  if (mongoStateColl && dbBackend === 'mongodb') {
+    void mongoStateColl
+      .updateOne({ _id: 'global' }, { $set: { data: db } }, { upsert: true })
+      .catch(() => {});
+  }
+}
+
+function loadCredentialsFile(): CredentialsFile {
+  let creds: CredentialsFile = {};
+  if (fs.existsSync(CREDENTIALS_PATH)) {
+    try {
+      creds = JSON.parse(fs.readFileSync(CREDENTIALS_PATH, 'utf-8')) as CredentialsFile;
+    } catch {
+      creds = {};
+    }
+  }
+  if (!creds.admin && fs.existsSync(LEGACY_ADMIN_PATH)) {
+    try {
+      const legacy = JSON.parse(fs.readFileSync(LEGACY_ADMIN_PATH, 'utf-8')) as CredentialRecord;
+      if (legacy?.email && legacy?.passwordHash) {
+        creds.admin = legacy;
+        fs.writeFileSync(CREDENTIALS_PATH, JSON.stringify(creds, null, 2));
+      }
+    } catch {
+      // ignore invalid legacy file
+    }
+  }
+  return creds;
+}
+
+function saveCredentialsFile(creds: CredentialsFile) {
+  fs.writeFileSync(CREDENTIALS_PATH, JSON.stringify(creds, null, 2));
+  if (mongoCredsColl && dbBackend === 'mongodb') {
+    void mongoCredsColl
+      .updateOne({ _id: 'auth' }, { $set: { data: creds } }, { upsert: true })
+      .catch(() => {});
+  }
+}
+
+function hashPassword(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function safeEqualString(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getEnvCredentials(role: AuthRole): { configured: boolean; email: string; password: string } {
+  if (role === 'owner') {
+    const pass = (process.env.OWNER_PASSWORD || process.env.OWNER_PASS || '').trim();
+    const email = (process.env.OWNER_EMAIL || 'owner@lmod.local').trim().toLowerCase();
+    return { configured: pass.length > 0, email, password: pass };
+  }
+  const pass = (process.env.ADMIN_PASSWORD || process.env.ADMIN_PASS || '').trim();
+  const email = (process.env.ADMIN_EMAIL || 'admin@lmod.local').trim().toLowerCase();
+  return { configured: pass.length > 0, email, password: pass };
+}
+
+function signSessionToken(email: string, role: AuthRole): string {
+  const payload: SessionPayload = {
+    jti: crypto.randomUUID(),
+    email,
+    role,
+    exp: Date.now() + SESSION_TTL_MS,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', TOKEN_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+function verifySessionToken(token: string): SessionPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto.createHmac('sha256', TOKEN_SECRET).update(encoded).digest('base64url');
+  if (!safeEqualString(sig, expectedSig)) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf-8')) as SessionPayload;
+    if (!payload.jti || !payload.role || !payload.exp || payload.exp < Date.now()) {
+      return null;
+    }
+    if (revokedTokens.has(payload.jti)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function isSafeImageOrUrl(raw: string, allowDataImage = false): boolean {
+  if (!raw || typeof raw !== 'string') return false;
+  if (allowDataImage && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(raw)) {
+    return true;
+  }
+  return isSafeHttpUrl(raw);
+}
+
+function cleanupUnreferencedZip(storedName: string | undefined) {
+  if (!storedName) return;
+  const stillReferenced = db.mods.some((m) => m.zipFile && m.zipFile.storedName === storedName);
+  if (stillReferenced) return;
+
+  const safeName = path.basename(storedName);
+  const resolved = path.resolve(UPLOADS_DIR, safeName);
+  if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+    try {
+      fs.unlinkSync(resolved);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+
+  if (mongoGridFs && dbBackend === 'mongodb') {
+    void mongoGridFs
+      .find({ filename: safeName })
+      .toArray()
+      .then((files) => Promise.all(files.map((f) => mongoGridFs!.delete(f._id))))
+      .catch(() => {});
+  }
+}
+
+function pushLog(type: DatabaseSchema['stats']['logs'][number]['type'], msg: string) {
+  db.stats.logs.unshift({
+    type,
+    time: new Date().toLocaleTimeString(),
+    msg,
+  });
+  if (db.stats.logs.length > 60) {
+    db.stats.logs = db.stats.logs.slice(0, 60);
+  }
+}
+
+function getBearerToken(req: Request): string | null {
+  const auth = req.headers.authorization;
+  if (!auth || !auth.startsWith('Bearer ')) return null;
+  return auth.slice('Bearer '.length).trim();
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  const token = getBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+  const session = verifySessionToken(token);
+  if (!session) {
+    res.status(401).json({ error: 'Session expired. Please sign in again.' });
+    return;
+  }
+  if (!db.settings.adminPanelEnabled && session.role !== 'owner') {
+    res.status(403).json({ error: 'Admin panel has been disabled by the Owner.' });
+    return;
+  }
+  (req as Request & { authSession?: SessionPayload }).authSession = session;
+  next();
+}
+
+function requireOwner(req: Request, res: Response, next: NextFunction) {
+  const token = getBearerToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Owner authentication required.' });
+    return;
+  }
+  const session = verifySessionToken(token);
+  if (!session) {
+    res.status(401).json({ error: 'Session expired. Please sign in again.' });
+    return;
+  }
+  if (session.role !== 'owner') {
+    res.status(403).json({ error: 'Owner privileges required.' });
+    return;
+  }
+  (req as Request & { authSession?: SessionPayload }).authSession = session;
+  next();
+}
+
+const uploadStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    cb(null, UPLOADS_DIR);
+  },
+  filename: (_req, file, cb) => {
+    const safeName = sanitizeZipFilename(file.originalname);
+    const unique = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeName}`;
+    cb(null, unique);
+  },
+});
+
+const uploadZipMiddleware = multer({
+  storage: uploadStorage,
+  limits: {
+    fileSize: 100 * 1024 * 1024,
+    files: 1,
+  },
+  fileFilter: (_req, file, cb) => {
+    const lower = file.originalname.toLowerCase();
+    const allowedMimes = [
+      'application/zip',
+      'application/x-zip-compressed',
+      'application/octet-stream',
+      'multipart/x-zip',
+    ];
+    if (!lower.endsWith('.zip') && !allowedMimes.includes(file.mimetype)) {
+      cb(new Error('Only .zip files are allowed.'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+function collectRenderProjectEntries(): ZipBuildEntry[] {
+  const entries: ZipBuildEntry[] = [];
+  const rootFiles = [
+    'package.json',
+    'package-lock.json',
+    'render.yaml',
+    '.env.example',
+    '.gitignore',
+    'index.html',
+    'tsconfig.json',
+    'vite.config.ts',
+    'server.ts',
+    'metadata.json',
+  ];
+
+  for (const rel of rootFiles) {
+    const abs = path.resolve(ROOT_DIR, rel);
+    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+      entries.push({
+        name: rel,
+        data: new Uint8Array(fs.readFileSync(abs)),
+      });
+    }
+  }
+
+  function walkDir(dirAbs: string, relPrefix: string, skipDirs: Set<string>) {
+    if (!fs.existsSync(dirAbs)) return;
+    const items = fs.readdirSync(dirAbs, { withFileTypes: true });
+    for (const item of items) {
+      const relPath = `${relPrefix}/${item.name}`;
+      if (skipDirs.has(relPath) || item.name.startsWith('.DS_Store')) continue;
+      const absPath = path.resolve(dirAbs, item.name);
+      if (item.isDirectory()) {
+        walkDir(absPath, relPath, skipDirs);
+      } else if (item.isFile()) {
+        entries.push({
+          name: relPath,
+          data: new Uint8Array(fs.readFileSync(absPath)),
+        });
+      }
+    }
+  }
+
+  walkDir(path.resolve(ROOT_DIR, 'src'), 'src', new Set());
+  walkDir(path.resolve(ROOT_DIR, 'public'), 'public', new Set(['public/assets/aistudio']));
+
+  return entries;
+}
+
+async function startServer() {
+  await initMongoIfConfigured();
+
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '15mb' }));
+
+  // ==========================================
+  // Health Check (Render / Cloud Run ready)
+  // ==========================================
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'lmod-free',
+      db: dbBackend,
+      uptimeSec: Math.round(process.uptime()),
+    });
+  });
+
+  // ==========================================
+  // Dual-Role Auth & First-Run Setup Routes
+  // ==========================================
+  function getAuthStatus(role: AuthRole) {
+    const envCfg = getEnvCredentials(role);
+    const creds = loadCredentialsFile();
+    const record = role === 'owner' ? creds.owner : creds.admin;
+    return {
+      role,
+      needsSetup: !envCfg.configured && !record,
+      envConfigured: envCfg.configured,
+      adminPanelEnabled: db.settings.adminPanelEnabled,
+    };
+  }
+
+  app.get('/api/admin/status', (_req, res) => {
+    res.json(getAuthStatus('admin'));
+  });
+
+  app.get('/api/auth/status', (req, res) => {
+    const role: AuthRole = req.query.role === 'owner' ? 'owner' : 'admin';
+    res.json(getAuthStatus(role));
+  });
+
+  function handleBootstrap(role: AuthRole, req: Request, res: Response) {
+    const envCfg = getEnvCredentials(role);
+    const creds = loadCredentialsFile();
+    const existing = role === 'owner' ? creds.owner : creds.admin;
+
+    if (envCfg.configured || existing) {
+      res.status(409).json({
+        error: `${role === 'owner' ? 'Owner' : 'Admin'} credentials are already configured.`,
+      });
+      return;
+    }
+
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const record: CredentialRecord = {
+      email,
+      salt,
+      passwordHash: hashPassword(password, salt),
+      createdAt: Date.now(),
+    };
+
+    if (role === 'owner') creds.owner = record;
+    else creds.admin = record;
+    saveCredentialsFile(creds);
+
+    const token = signSessionToken(email, role);
+    pushLog('login', `${role === 'owner' ? 'Owner' : 'Admin'} account claimed (${email})`);
+    saveDb();
+
+    res.json({ ok: true, token, role, email });
+  }
+
+  app.post('/api/admin/bootstrap', (req, res) => handleBootstrap('admin', req, res));
+
+  app.post('/api/auth/bootstrap', (req, res) => {
+    const role: AuthRole = req.body?.role === 'owner' ? 'owner' : 'admin';
+    handleBootstrap(role, req, res);
+  });
+
+  app.post('/api/login', (req, res) => {
+    const requestedRole: AuthRole = req.body?.type === 'owner' ? 'owner' : 'admin';
+    if (requestedRole === 'admin' && !db.settings.adminPanelEnabled) {
+      res.status(403).json({ error: 'Admin panel has been disabled by Owner.' });
+      return;
+    }
+
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+
+    if (!email || !password) {
+      res.status(400).json({ error: 'Email and password are required.' });
+      return;
+    }
+
+    const envCfg = getEnvCredentials(requestedRole);
+    let valid = false;
+
+    if (envCfg.configured) {
+      valid =
+        safeEqualString(email, envCfg.email) && safeEqualString(password, envCfg.password);
+    } else {
+      const creds = loadCredentialsFile();
+      const record = requestedRole === 'owner' ? creds.owner : creds.admin;
+      if (!record) {
+        res.status(400).json({
+          error: `${requestedRole === 'owner' ? 'Owner' : 'Admin'} account not yet claimed. Complete setup first.`,
+        });
+        return;
+      }
+      const attemptHash = hashPassword(password, record.salt);
+      valid =
+        safeEqualString(email, record.email) && safeEqualString(attemptHash, record.passwordHash);
+    }
+
+    if (!valid) {
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    const token = signSessionToken(email, requestedRole);
+    pushLog('login', `${requestedRole === 'owner' ? 'Owner' : 'Admin'} signed in (${email})`);
+    saveDb();
+
+    res.json({ ok: true, token, role: requestedRole, email });
+  });
+
+  app.get('/api/verify', (req, res) => {
+    const token = getBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const session = verifySessionToken(token);
+    if (!session) {
+      res.status(401).json({ error: 'Session expired.' });
+      return;
+    }
+
+    const requestedRole = req.query.role === 'owner' ? 'owner' : 'admin';
+    if (requestedRole === 'owner' && session.role !== 'owner') {
+      res.status(403).json({ error: 'Owner role required.' });
+      return;
+    }
+    if (!db.settings.adminPanelEnabled && session.role !== 'owner') {
+      res.status(403).json({ error: 'Admin panel has been disabled by Owner.' });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      role: session.role,
+      email: session.email,
+      elevated: session.role === 'owner' && requestedRole === 'admin',
+    });
+  });
+
+  app.post('/api/logout', (req, res) => {
+    const token = getBearerToken(req);
+    if (token) {
+      const session = verifySessionToken(token);
+      if (session?.jti) revokedTokens.add(session.jti);
+    }
+    res.json({ ok: true });
+  });
+
+  // ==========================================
+  // Public Storefront & Settings Routes
+  // ==========================================
+  app.get('/api/settings', (_req, res) => {
+    res.json(db.settings);
+  });
+
+  app.post('/api/settings', requireAdmin, (req, res) => {
+    const session = (req as Request & { authSession?: SessionPayload }).authSession;
+    const body = req.body || {};
+
+    if (Array.isArray(body.categories)) {
+      db.settings.categories = (body.categories as Array<{ id?: unknown; name?: unknown; icon?: unknown }>)
+        .filter((c): c is { id: string; name: string; icon?: string } => {
+          return (
+            Boolean(c) &&
+            typeof c.id === 'string' &&
+            typeof c.name === 'string'
+          );
+        })
+        .map((c) => ({
+          id: c.id.slice(0, 64),
+          name: c.name.trim().slice(0, 60),
+          icon: typeof c.icon === 'string' ? c.icon.slice(0, 40) : 'fa-tag',
+        }));
+    }
+    if (typeof body.announcement === 'string') {
+      db.settings.announcement = body.announcement.slice(0, 300);
+    }
+    if (typeof body.downloadsEnabled === 'boolean') {
+      db.settings.downloadsEnabled = body.downloadsEnabled;
+    }
+    if (typeof body.maintenance === 'boolean') {
+      db.settings.maintenance = body.maintenance;
+    }
+
+    // Owner-only site controls & branding fields
+    if (session?.role === 'owner') {
+      if (typeof body.adminPanelEnabled === 'boolean') {
+        db.settings.adminPanelEnabled = body.adminPanelEnabled;
+      }
+      if (typeof body.registrationOpen === 'boolean') {
+        db.settings.registrationOpen = body.registrationOpen;
+      }
+      if (typeof body.logoText === 'string') {
+        db.settings.logoText = body.logoText.trim().slice(0, 40) || 'LMOD-FREE';
+      }
+      if (typeof body.heroTitle === 'string') {
+        db.settings.heroTitle = body.heroTitle.trim().slice(0, 140);
+      }
+      if (typeof body.heroSubtitle === 'string') {
+        db.settings.heroSubtitle = body.heroSubtitle.trim().slice(0, 320);
+      }
+      if (typeof body.safePromise === 'string') {
+        db.settings.safePromise = body.safePromise.trim().slice(0, 1000);
+      }
+      if (typeof body.safeRules === 'string') {
+        db.settings.safeRules = body.safeRules.trim().slice(0, 1500);
+      }
+      if (typeof body.loaderTitle === 'string') {
+        db.settings.loaderTitle = body.loaderTitle.trim().slice(0, 120);
+      }
+      if (typeof body.loaderSubtitle === 'string') {
+        db.settings.loaderSubtitle = body.loaderSubtitle.trim().slice(0, 200);
+      }
+      if (typeof body.loaderImage === 'string') {
+        if (body.loaderImage === '' || isSafeImageOrUrl(body.loaderImage, true)) {
+          db.settings.loaderImage = body.loaderImage;
+        }
+      }
+      if (Array.isArray(body.communityLinks)) {
+        const sanitizedLinks: CommunityLink[] = [];
+        for (const rawLink of body.communityLinks) {
+          if (!rawLink || typeof rawLink.name !== 'string' || typeof rawLink.url !== 'string') {
+            continue;
+          }
+          if (!isSafeHttpUrl(rawLink.url)) continue;
+          const img =
+            typeof rawLink.image === 'string' && isSafeImageOrUrl(rawLink.image, true)
+              ? rawLink.image
+              : '';
+          sanitizedLinks.push({
+            id: typeof rawLink.id === 'string' ? rawLink.id : crypto.randomUUID(),
+            name: rawLink.name.trim().slice(0, 60),
+            url: rawLink.url.trim(),
+            icon: typeof rawLink.icon === 'string' ? rawLink.icon.trim().slice(0, 40) : 'fa-link',
+            color:
+              typeof rawLink.color === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(rawLink.color)
+                ? rawLink.color
+                : '#8b5cf6',
+            image: img,
+          });
+        }
+        db.settings.communityLinks = sanitizedLinks;
+      }
+    }
+
+    saveDb();
+    res.json({ ok: true, settings: db.settings });
+  });
+
+  app.get('/api/mods', (_req, res) => {
+    res.json(db.mods);
+  });
+
+  // ==========================================
+  // .zip Upload & Streaming Download
+  // ==========================================
+  app.post('/api/upload-zip', requireAdmin, (req, res) => {
+    uploadZipMiddleware.single('zipFile')(req, res, async (err: unknown) => {
+      if (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to upload .zip file.';
+        res.status(400).json({ error: msg });
+        return;
+      }
+
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({ error: 'No .zip file provided.' });
+        return;
+      }
+
+      const storedBasename = path.basename(file.filename);
+      const storedPath = path.resolve(UPLOADS_DIR, storedBasename);
+      if (!storedPath.startsWith(UPLOADS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload path.' });
+        return;
+      }
+
+      try {
+        const fileBytes = fs.readFileSync(storedPath);
+        if (!isZipMagicBytes(fileBytes)) {
+          fs.unlinkSync(storedPath);
+          res
+            .status(400)
+            .json({ error: 'Invalid file signature. File must be a genuine .zip archive.' });
+          return;
+        }
+
+        const inspection = inspectZipCentralDirectory(fileBytes, 8);
+        if (!inspection.valid) {
+          fs.unlinkSync(storedPath);
+          res.status(400).json({ error: 'Corrupted or incomplete .zip archive.' });
+          return;
+        }
+
+        // Persist in MongoDB GridFS if active (survives Render ephemeral disk restarts)
+        if (mongoGridFs && dbBackend === 'mongodb') {
+          await new Promise<void>((resolve, reject) => {
+            const uploadStream = mongoGridFs!.openUploadStream(storedBasename, {
+              metadata: { contentType: 'application/zip' },
+            });
+            uploadStream.on('finish', () => resolve());
+            uploadStream.on('error', reject);
+            uploadStream.end(fileBytes);
+          });
+        }
+
+        const safeOriginalName = sanitizeZipFilename(file.originalname);
+        const meta: ZipPackageMeta = {
+          storedName: storedBasename,
+          originalName: safeOriginalName,
+          sizeBytes: file.size,
+          sizeFormatted: formatFileSize(file.size),
+          entryCount: inspection.entryCount,
+          entriesPreview: inspection.entriesPreview,
+          uploadedAt: Date.now(),
+        };
+
+        pushLog('upload', `Uploaded .zip package: ${safeOriginalName} (${meta.sizeFormatted})`);
+        saveDb();
+
+        res.json({ ok: true, zipFile: meta });
+      } catch {
+        if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
+        res.status(500).json({ error: 'Failed to process uploaded .zip archive.' });
+      }
+    });
+  });
+
+  app.get('/api/mods/:id/download', async (req, res) => {
+    if (!db.settings.downloadsEnabled) {
+      res.status(403).json({ error: 'Downloads are temporarily disabled by Owner.' });
+      return;
+    }
+
+    const modId = Number(req.params.id);
+    const mod = db.mods.find((m) => m.id === modId);
+    if (!mod) {
+      res.status(404).json({ error: 'Mod not found.' });
+      return;
+    }
+
+    if (mod.zipFile && mod.zipFile.storedName) {
+      const safeBasename = path.basename(mod.zipFile.storedName);
+      const resolvedPath = path.resolve(UPLOADS_DIR, safeBasename);
+      const downloadFilename = sanitizeZipFilename(mod.zipFile.originalName || `${mod.title}.zip`);
+
+      if (resolvedPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolvedPath)) {
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.sendFile(resolvedPath);
+        return;
+      }
+
+      // Restore from MongoDB GridFS if container restarted on Render
+      if (mongoGridFs && dbBackend === 'mongodb') {
+        const files = await mongoGridFs.find({ filename: safeBasename }).limit(1).toArray();
+        if (files.length > 0) {
+          res.setHeader('Content-Type', 'application/zip');
+          res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          mongoGridFs.openDownloadStreamByName(safeBasename).pipe(res);
+          return;
+        }
+      }
+
+      res.status(404).json({ error: 'Uploaded .zip package was not found on server.' });
+      return;
+    }
+
+    if (isSafeHttpUrl(mod.downloadUrl)) {
+      res.redirect(mod.downloadUrl);
+      return;
+    }
+
+    res.status(404).json({ error: 'No valid download source attached to this mod.' });
+  });
+
+  app.post('/api/mods', requireAdmin, (req, res) => {
+    const body = req.body || {};
+    const zipFile: ZipPackageMeta | null =
+      body.zipFile && typeof body.zipFile.storedName === 'string' ? body.zipFile : null;
+
+    if (zipFile) {
+      const candidatePath = path.resolve(UPLOADS_DIR, path.basename(zipFile.storedName));
+      const existsLocally =
+        candidatePath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(candidatePath);
+      if (!existsLocally && dbBackend !== 'mongodb') {
+        res.status(400).json({ error: 'Referenced .zip package does not exist on server.' });
+        return;
+      }
+    }
+
+    const validation = validateModInput({
+      title: body.title,
+      game: body.game,
+      category: body.category,
+      desc: body.desc,
+      downloadUrl: body.downloadUrl,
+      hasZipFile: Boolean(zipFile),
+      youtubeUrl: body.youtubeUrl,
+    });
+
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const images: string[] =
+      Array.isArray(body.images) && body.images.length > 0
+        ? body.images.filter(
+            (i: unknown) => typeof i === 'string' && isSafeImageOrUrl(i.trim(), true)
+          )
+        : [
+            'https://images.unsplash.com/photo-1542751371-adc38448a05e?auto=format&fit=crop&w=900&q=80',
+          ];
+
+    const features: string[] = Array.isArray(body.features)
+      ? body.features.filter((f: unknown) => typeof f === 'string' && f.trim().length > 0)
+      : [];
+
+    const editId = body.id ? Number(body.id) : null;
+
+    if (editId) {
+      const idx = db.mods.findIndex((m) => m.id === editId);
+      if (idx === -1) {
+        res.status(404).json({ error: 'Mod not found.' });
+        return;
+      }
+
+      const previousZipName = db.mods[idx].zipFile?.storedName;
+      const finalDownloadUrl = zipFile
+        ? `/api/mods/${editId}/download`
+        : String(body.downloadUrl).trim();
+
+      db.mods[idx] = {
+        ...db.mods[idx],
+        title: String(body.title).trim(),
+        game: String(body.game).trim(),
+        category: String(body.category).trim(),
+        desc: String(body.desc).trim(),
+        img: images[0],
+        images,
+        author: typeof body.author === 'string' && body.author.trim() ? body.author.trim() : 'Loch',
+        version:
+          typeof body.version === 'string' && body.version.trim() ? body.version.trim() : '1.0',
+        size:
+          typeof body.size === 'string' && body.size.trim()
+            ? body.size.trim()
+            : zipFile
+            ? zipFile.sizeFormatted
+            : '15MB',
+        badge: body.badge || db.mods[idx].badge || 'NEW',
+        features,
+        youtubeUrl: typeof body.youtubeUrl === 'string' ? body.youtubeUrl.trim() : '',
+        downloadUrl: finalDownloadUrl,
+        zipFile,
+      };
+
+      if (previousZipName && previousZipName !== zipFile?.storedName) {
+        cleanupUnreferencedZip(previousZipName);
+      }
+
+      saveDb();
+      res.json({ ok: true, mod: db.mods[idx] });
+      return;
+    }
+
+    const newId = Date.now();
+    const newMod: ModItem = {
+      id: newId,
+      title: String(body.title).trim(),
+      game: String(body.game).trim(),
+      category: String(body.category).trim(),
+      desc: String(body.desc).trim(),
+      img: images[0],
+      images,
+      author: typeof body.author === 'string' && body.author.trim() ? body.author.trim() : 'Loch',
+      version: typeof body.version === 'string' && body.version.trim() ? body.version.trim() : '1.0',
+      size:
+        typeof body.size === 'string' && body.size.trim()
+          ? body.size.trim()
+          : zipFile
+          ? zipFile.sizeFormatted
+          : '15MB',
+      badge: body.badge || 'NEW',
+      features,
+      youtubeUrl: typeof body.youtubeUrl === 'string' ? body.youtubeUrl.trim() : '',
+      downloadUrl: zipFile ? `/api/mods/${newId}/download` : String(body.downloadUrl).trim(),
+      zipFile,
+    };
+
+    db.mods.unshift(newMod);
+    db.stats.mods[String(newId)] = { downloads: 0, loves: 0, ratings: 0 };
+    pushLog(
+      'upload',
+      zipFile
+        ? `Published "${newMod.title}" with .zip (${zipFile.originalName})`
+        : `Published "${newMod.title}"`
+    );
+    saveDb();
+
+    res.json({ ok: true, mod: newMod });
+  });
+
+  app.delete('/api/mods/:id', requireAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    const idx = db.mods.findIndex((m) => m.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Mod not found.' });
+      return;
+    }
+    const [removed] = db.mods.splice(idx, 1);
+    delete db.stats.mods[String(id)];
+    if (removed.zipFile?.storedName) {
+      cleanupUnreferencedZip(removed.zipFile.storedName);
+    }
+    saveDb();
+    res.json({ ok: true });
+  });
+
+  // ==========================================
+  // Owner-Only Render Project .zip Bundle Export
+  // ==========================================
+  app.get('/api/owner/export-render-zip', requireOwner, (_req, res) => {
+    try {
+      const entries = collectRenderProjectEntries();
+      const archiveBytes = buildZipArchive(entries);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', 'attachment; filename="lmod-free-render.zip"');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(Buffer.from(archiveBytes));
+    } catch {
+      res.status(500).json({ error: 'Failed to package Render project archive.' });
+    }
+  });
+
+  // ==========================================
+  // Device Auth, Users (Owner Block/Delete) & Stats
+  // ==========================================
+  app.post('/api/auth-device', (req, res) => {
+    const deviceId =
+      typeof req.body?.deviceId === 'string'
+        ? req.body.deviceId.slice(0, 128)
+        : `dev-${Date.now()}`;
+    const country = typeof req.body?.country === 'string' ? req.body.country.slice(0, 4) : 'UN';
+    const device =
+      typeof req.body?.device === 'string' ? req.body.device.slice(0, 80) : 'Desktop PC';
+    const version =
+      typeof req.body?.version === 'string' ? req.body.version.slice(0, 60) : 'Unknown OS';
+
+    let user = db.users.find((u) => u.deviceId === deviceId);
+    if (user && user.isBlocked) {
+      res.status(403).json({ blocked: true, error: 'Your device has been blocked by Owner.' });
+      return;
+    }
+
+    if (!user) {
+      user = {
+        id: crypto.randomUUID(),
+        deviceId,
+        name: `Guest-${deviceId.slice(0, 5)}`,
+        country,
+        device,
+        version,
+        online: true,
+        isBlocked: false,
+        lastSeen: Date.now(),
+      };
+      db.users.unshift(user);
+      db.stats.total_users = db.users.length;
+    } else {
+      user.country = country || user.country;
+      user.device = device || user.device;
+      user.version = version || user.version;
+      user.online = true;
+      user.lastSeen = Date.now();
+    }
+
+    saveDb();
+    res.json({ ok: true, user });
+  });
+
+  app.post('/api/user-verify', (req, res) => {
+    const id = typeof req.body?.id === 'string' ? req.body.id : '';
+    const user = db.users.find((u) => u.id === id);
+    if (!user) {
+      res.json({ ok: true });
+      return;
+    }
+    if (user.isBlocked) {
+      res.json({ ok: false, blocked: true });
+      return;
+    }
+    user.online = true;
+    user.lastSeen = Date.now();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/user-offline', (req, res) => {
+    const id = typeof req.body?.id === 'string' ? req.body.id : '';
+    const user = db.users.find((u) => u.id === id);
+    if (user) {
+      user.online = false;
+      user.lastSeen = Date.now();
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/users', requireAdmin, (_req, res) => {
+    const now = Date.now();
+    res.json(
+      db.users.map((u) => ({
+        ...u,
+        online: Boolean(u.online && !u.isBlocked && now - u.lastSeen < 120_000),
+      }))
+    );
+  });
+
+  app.post('/api/users/:id/block', requireOwner, (req, res) => {
+    const id = String(req.params.id);
+    const user = db.users.find((u) => String(u.id) === id);
+    if (!user) {
+      res.status(404).json({ error: 'Device not found.' });
+      return;
+    }
+    user.isBlocked = !user.isBlocked;
+    if (user.isBlocked) user.online = false;
+    saveDb();
+    res.json({ ok: true, isBlocked: user.isBlocked });
+  });
+
+  app.delete('/api/users/:id', requireOwner, (req, res) => {
+    const id = String(req.params.id);
+    const idx = db.users.findIndex((u) => String(u.id) === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Device not found.' });
+      return;
+    }
+    db.users.splice(idx, 1);
+    db.stats.total_users = db.users.length;
+    saveDb();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/stats', (_req, res) => {
+    res.json({
+      ...db.stats,
+      total_users: db.users.length,
+    });
+  });
+
+  app.post('/api/stats/visit', (req, res) => {
+    db.stats.visits += 1;
+    const userName =
+      typeof req.body?.userName === 'string' ? req.body.userName.slice(0, 40) : 'Guest';
+    pushLog('visit', `${userName} visited LMOD-FREE`);
+    saveDb();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/stats/log', (req, res) => {
+    const type = req.body?.type === 'register' ? 'register' : 'visit';
+    const userName =
+      typeof req.body?.userName === 'string' ? req.body.userName.slice(0, 40) : 'Guest';
+    if (type === 'register') {
+      pushLog('register', `${userName} connected`);
+      saveDb();
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/stats/action/:type/:id', (req, res) => {
+    const actionType = req.params.type;
+    const modId = String(req.params.id);
+    const mod = db.mods.find((m) => String(m.id) === modId);
+    if (!mod) {
+      res.status(404).json({ error: 'Mod not found.' });
+      return;
+    }
+
+    if (!db.stats.mods[modId]) {
+      db.stats.mods[modId] = { downloads: 0, loves: 0, ratings: 0 };
+    }
+
+    const userName =
+      typeof req.body?.userName === 'string' ? req.body.userName.slice(0, 40) : 'Guest';
+
+    if (actionType === 'download') {
+      if (!db.settings.downloadsEnabled) {
+        res.status(403).json({ error: 'Downloads are temporarily disabled by Owner.' });
+        return;
+      }
+      db.stats.global_downloads += 1;
+      db.stats.mods[modId].downloads += 1;
+      pushLog('download', `${userName} downloaded "${mod.title}"`);
+      saveDb();
+      res.json({ ok: true, counted: true });
+      return;
+    }
+
+    if (actionType === 'love') {
+      db.stats.global_loves += 1;
+      db.stats.mods[modId].loves += 1;
+      pushLog('love', `${userName} loved "${mod.title}"`);
+      saveDb();
+      res.json({ ok: true });
+      return;
+    }
+
+    if (actionType === 'rating') {
+      db.stats.global_ratings += 1;
+      db.stats.mods[modId].ratings += 1;
+      pushLog('rating', `${userName} rated "${mod.title}"`);
+      saveDb();
+      res.json({ ok: true });
+      return;
+    }
+
+    res.status(400).json({ error: 'Unsupported action type.' });
+  });
+
+  app.post('/api/stats/logs/clear', requireAdmin, (_req, res) => {
+    db.stats.logs = [];
+    saveDb();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/stats/reset/all', requireOwner, (_req, res) => {
+    const removedZips = db.mods
+      .map((m) => m.zipFile?.storedName)
+      .filter((n): n is string => Boolean(n));
+    db.mods = [];
+    db.stats.visits = 0;
+    db.stats.global_downloads = 0;
+    db.stats.global_loves = 0;
+    db.stats.global_ratings = 0;
+    db.stats.mods = {};
+    db.stats.logs = [];
+    for (const storedName of removedZips) {
+      cleanupUnreferencedZip(storedName);
+    }
+    saveDb();
+    res.json({ ok: true });
+  });
+
+  app.post('/api/stats/reset/:field', requireOwner, (req, res) => {
+    const field = req.params.field;
+    const allowed = [
+      'visits',
+      'visits_minus_one',
+      'global_downloads',
+      'global_loves_ratings',
+      'mods',
+    ];
+    if (!allowed.includes(field)) {
+      res.status(400).json({ error: 'Invalid reset field.' });
+      return;
+    }
+
+    if (field === 'visits') {
+      db.stats.visits = 0;
+    } else if (field === 'visits_minus_one') {
+      db.stats.visits = Math.max(0, db.stats.visits - 1);
+    } else if (field === 'global_downloads') {
+      db.stats.global_downloads = 0;
+      for (const k of Object.keys(db.stats.mods)) {
+        db.stats.mods[k].downloads = 0;
+      }
+    } else if (field === 'global_loves_ratings') {
+      db.stats.global_loves = 0;
+      db.stats.global_ratings = 0;
+      for (const k of Object.keys(db.stats.mods)) {
+        db.stats.mods[k].loves = 0;
+        db.stats.mods[k].ratings = 0;
+      }
+    } else if (field === 'mods') {
+      const removedZips = db.mods
+        .map((m) => m.zipFile?.storedName)
+        .filter((n): n is string => Boolean(n));
+      db.mods = [];
+      db.stats.mods = {};
+      for (const storedName of removedZips) {
+        cleanupUnreferencedZip(storedName);
+      }
+    }
+
+    saveDb();
+    res.json({ ok: true });
+  });
+
+  // ==========================================
+  // Vite Middleware (Dev) or Static Dist (Prod / Render)
+  // ==========================================
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`LMOD-FREE server running at http://0.0.0.0:${PORT} [db=${dbBackend}]`);
+  });
+}
+
+startServer();
