@@ -1,0 +1,207 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  formatFileSize,
+  isZipMagicBytes,
+  inspectZipCentralDirectory,
+  sanitizeZipFilename,
+  isSafeHttpUrl,
+  getYouTubeId,
+  timeAgo,
+  filterModsByCategory,
+  validateModInput,
+  crc32,
+  buildZipArchive,
+} from './modUtils';
+import type { ModItem } from '../types/mod';
+
+/**
+ * Builds a minimal valid uncompressed ZIP buffer containing one named file entry
+ * so unit tests can verify central-directory parsing without external dependencies.
+ */
+function buildSampleZipBuffer(filename: string, contentText: string): Uint8Array {
+  const encoder = new TextEncoder();
+  const nameBytes = encoder.encode(filename);
+  const dataBytes = encoder.encode(contentText);
+
+  const localHeaderLen = 30 + nameBytes.length;
+  const cdOffset = localHeaderLen + dataBytes.length;
+  const cdLen = 46 + nameBytes.length;
+  const eocdLen = 22;
+  const totalLen = cdOffset + cdLen + eocdLen;
+
+  const buf = new Uint8Array(totalLen);
+  const view = new DataView(buf.buffer);
+
+  // Local file header (PK\x03\x04)
+  view.setUint32(0, 0x04034b50, true);
+  view.setUint16(4, 20, true);
+  view.setUint32(18, dataBytes.length, true);
+  view.setUint32(22, dataBytes.length, true);
+  view.setUint16(26, nameBytes.length, true);
+  buf.set(nameBytes, 30);
+  buf.set(dataBytes, localHeaderLen);
+
+  // Central directory header (PK\x01\x02)
+  view.setUint32(cdOffset, 0x02014b50, true);
+  view.setUint16(cdOffset + 4, 20, true);
+  view.setUint16(cdOffset + 6, 20, true);
+  view.setUint32(cdOffset + 20, dataBytes.length, true);
+  view.setUint32(cdOffset + 24, dataBytes.length, true);
+  view.setUint16(cdOffset + 28, nameBytes.length, true);
+  view.setUint32(cdOffset + 42, 0, true);
+  buf.set(nameBytes, cdOffset + 46);
+
+  // End of central directory (PK\x05\x06)
+  const eocdOffset = cdOffset + cdLen;
+  view.setUint32(eocdOffset, 0x06054b50, true);
+  view.setUint16(eocdOffset + 8, 1, true);
+  view.setUint16(eocdOffset + 10, 1, true);
+  view.setUint32(eocdOffset + 12, cdLen, true);
+  view.setUint32(eocdOffset + 16, cdOffset, true);
+
+  return buf;
+}
+
+test('formatFileSize formats bytes, KB, MB, and GB cleanly', () => {
+  assert.equal(formatFileSize(0), '0 B');
+  assert.equal(formatFileSize(512), '512 B');
+  assert.equal(formatFileSize(1536), '1.5 KB');
+  assert.equal(formatFileSize(2 * 1024 * 1024), '2 MB');
+  assert.equal(formatFileSize(1.5 * 1024 * 1024 * 1024), '1.5 GB');
+});
+
+test('isZipMagicBytes validates ZIP signatures and rejects non-ZIP buffers', () => {
+  assert.equal(isZipMagicBytes(new Uint8Array([0x50, 0x4b, 0x03, 0x04])), true);
+  assert.equal(isZipMagicBytes(new Uint8Array([0x50, 0x4b, 0x05, 0x06])), true);
+  assert.equal(isZipMagicBytes(new Uint8Array([0x25, 0x50, 0x44, 0x46])), false); // PDF
+  assert.equal(isZipMagicBytes(new Uint8Array([0x50, 0x4b])), false);
+});
+
+test('inspectZipCentralDirectory extracts entry count and preview names safely', () => {
+  const zip = buildSampleZipBuffer('mods/menu_config.json', '{"enabled":true}');
+  const result = inspectZipCentralDirectory(zip);
+  assert.equal(result.valid, true);
+  assert.equal(result.entryCount, 1);
+  assert.deepEqual(result.entriesPreview, ['mods/menu_config.json']);
+
+  const invalid = inspectZipCentralDirectory(new Uint8Array([1, 2, 3, 4, 5, 6]));
+  assert.equal(invalid.valid, false);
+  assert.equal(invalid.entryCount, 0);
+});
+
+test('sanitizeZipFilename blocks path traversal and forces .zip suffix', () => {
+  assert.equal(sanitizeZipFilename('../../etc/passwd'), 'passwd.zip');
+  assert.equal(sanitizeZipFilename('C:\\temp\\my mod v2.ZIP'), 'my_mod_v2.zip');
+  assert.equal(sanitizeZipFilename('...hidden'), 'hidden.zip');
+});
+
+test('isSafeHttpUrl allows http/https and rejects javascript/data schemes', () => {
+  assert.equal(isSafeHttpUrl('https://example.com/file.zip'), true);
+  assert.equal(isSafeHttpUrl('http://localhost:3000/test'), true);
+  assert.equal(isSafeHttpUrl('javascript:alert(1)'), false);
+  assert.equal(isSafeHttpUrl('data:text/html,<script>alert(1)</script>'), false);
+  assert.equal(isSafeHttpUrl('not-a-url'), false);
+});
+
+test('getYouTubeId extracts 11-char video ID from youtube.com and youtu.be URLs', () => {
+  assert.equal(getYouTubeId('https://www.youtube.com/watch?v=dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+  assert.equal(getYouTubeId('https://youtu.be/dQw4w9WgXcQ'), 'dQw4w9WgXcQ');
+  assert.equal(getYouTubeId('https://evil.com/watch?v=dQw4w9WgXcQ'), null);
+});
+
+test('timeAgo formats relative elapsed timestamps', () => {
+  const base = 1_700_000_000_000;
+  assert.equal(timeAgo(base - 30_000, base), '30s ago');
+  assert.equal(timeAgo(base - 5 * 60_000, base), '5m ago');
+  assert.equal(timeAgo(base - 3 * 3600_000, base), '3h ago');
+  assert.equal(timeAgo(base - 4 * 86400_000, base), '4d ago');
+});
+
+test('filterModsByCategory filters correctly and supports all', () => {
+  const mods: ModItem[] = [
+    {
+      id: 1,
+      title: 'A',
+      game: 'G1',
+      category: 'action',
+      desc: 'D',
+      img: '',
+      images: [],
+      author: 'Loch',
+      version: '1.0',
+      size: '5 MB',
+      features: [],
+      downloadUrl: 'https://example.com/a.zip',
+    },
+    {
+      id: 2,
+      title: 'B',
+      game: 'G2',
+      category: 'racing',
+      desc: 'D',
+      img: '',
+      images: [],
+      author: 'Loch',
+      version: '1.0',
+      size: '8 MB',
+      features: [],
+      downloadUrl: 'https://example.com/b.zip',
+    },
+  ];
+  assert.equal(filterModsByCategory(mods, 'all').length, 2);
+  assert.equal(filterModsByCategory(mods, 'racing').length, 1);
+  assert.equal(filterModsByCategory(mods, 'racing')[0].title, 'B');
+});
+
+test('validateModInput validates required fields, zip/url source, and youtube URL', () => {
+  assert.equal(
+    validateModInput({
+      title: 'Speed Mod',
+      game: 'Racing X',
+      category: 'racing',
+      desc: 'Fast cars',
+      hasZipFile: true,
+    }).ok,
+    true
+  );
+  assert.equal(
+    validateModInput({
+      title: 'Speed Mod',
+      game: 'Racing X',
+      category: 'racing',
+      desc: 'Fast cars',
+      downloadUrl: 'javascript:alert(1)',
+      hasZipFile: false,
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateModInput({
+      title: 'Speed Mod',
+      game: 'Racing X',
+      category: 'racing',
+      desc: 'Fast cars',
+      hasZipFile: true,
+      youtubeUrl: 'https://evil.com/video',
+    }).ok,
+    false
+  );
+});
+
+test('buildZipArchive produces valid ZIP with CRC32 and passes inspectZipCentralDirectory', () => {
+  const helloBytes = new TextEncoder().encode('hello');
+  assert.equal(crc32(helloBytes), 0x3610a686);
+
+  const archive = buildZipArchive([
+    { name: 'package.json', data: new TextEncoder().encode('{"name":"lmod-free"}') },
+    { name: 'src/App.tsx', data: new TextEncoder().encode('export default function App() {}') },
+  ]);
+
+  assert.equal(isZipMagicBytes(archive), true);
+  const info = inspectZipCentralDirectory(archive, 10);
+  assert.equal(info.valid, true);
+  assert.equal(info.entryCount, 2);
+  assert.deepEqual(info.entriesPreview, ['package.json', 'src/App.tsx']);
+});
+
