@@ -2,11 +2,84 @@ import type {
   ModItem,
   SiteSettings,
   StatsData,
+  TerminalStatusResponse,
   UserDevice,
   ZipPackageMeta,
 } from '../types/mod';
 
 export type AuthRole = 'admin' | 'owner';
+
+export interface SavedAuthSession {
+  token: string;
+  role: AuthRole;
+  email: string;
+  savedAt: number;
+}
+
+const SESSION_KEY_PREFIX = 'lmod_saved_auth_';
+const ACTIVE_SESSION_KEY = 'lmod_saved_auth_active';
+
+export function saveRoleSession(session: SavedAuthSession): void {
+  try {
+    const raw = JSON.stringify(session);
+    localStorage.setItem(`${SESSION_KEY_PREFIX}${session.role}`, raw);
+    localStorage.setItem(ACTIVE_SESSION_KEY, raw);
+  } catch {
+    // ignore storage quota error
+  }
+}
+
+export function getSavedSession(preferredRole?: AuthRole): SavedAuthSession | null {
+  try {
+    const keys = preferredRole
+      ? [`${SESSION_KEY_PREFIX}${preferredRole}`, ACTIVE_SESSION_KEY]
+      : [ACTIVE_SESSION_KEY, `${SESSION_KEY_PREFIX}owner`, `${SESSION_KEY_PREFIX}admin`];
+
+    for (const key of keys) {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as Partial<SavedAuthSession>;
+      if (
+        typeof parsed?.token === 'string' &&
+        parsed.token.length > 10 &&
+        (parsed.role === 'admin' || parsed.role === 'owner')
+      ) {
+        // An owner token is valid for both owner and admin panels
+        if (preferredRole === 'owner' && parsed.role !== 'owner') continue;
+        return {
+          token: parsed.token,
+          role: parsed.role,
+          email: typeof parsed.email === 'string' ? parsed.email : '',
+          savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
+        };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearSavedSessions(role?: AuthRole): void {
+  try {
+    if (role) {
+      localStorage.removeItem(`${SESSION_KEY_PREFIX}${role}`);
+      const activeRaw = localStorage.getItem(ACTIVE_SESSION_KEY);
+      if (activeRaw) {
+        const parsed = JSON.parse(activeRaw) as Partial<SavedAuthSession>;
+        if (parsed?.role === role) {
+          localStorage.removeItem(ACTIVE_SESSION_KEY);
+        }
+      }
+      return;
+    }
+    localStorage.removeItem(`${SESSION_KEY_PREFIX}admin`);
+    localStorage.removeItem(`${SESSION_KEY_PREFIX}owner`);
+    localStorage.removeItem(ACTIVE_SESSION_KEY);
+  } catch {
+    // ignore storage error
+  }
+}
 
 export interface AuthStatusResponse {
   role: AuthRole;
@@ -38,6 +111,22 @@ export async function fetchMods(): Promise<ModItem[]> {
 export async function fetchStats(): Promise<StatsData> {
   const res = await fetch('/api/stats', { cache: 'no-store' });
   if (!res.ok) throw new Error('Failed to load stats');
+  return res.json();
+}
+
+export async function fetchTerminalStatus(): Promise<TerminalStatusResponse> {
+  const res = await fetch('/api/terminal', { cache: 'no-store' });
+  if (!res.ok) throw new Error('Failed to load terminal status');
+  return res.json();
+}
+
+export async function heartbeatDevice(userRecordId: string): Promise<{ ok: boolean; blocked?: boolean }> {
+  const res = await fetch('/api/user-verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: userRecordId }),
+  });
+  if (!res.ok) return { ok: false };
   return res.json();
 }
 
