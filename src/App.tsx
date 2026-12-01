@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bolt,
   Car,
@@ -11,6 +11,7 @@ import {
   Skull,
   Star,
   Tag,
+  Terminal,
   Wrench,
   XCircle,
 } from 'lucide-react';
@@ -23,10 +24,14 @@ import type {
   ToastType,
 } from './types/mod';
 import {
+  clearSavedSessions,
   fetchMods,
   fetchSettings,
   fetchStats,
+  getSavedSession,
+  heartbeatDevice,
   logoutApi,
+  saveRoleSession,
   verifyRoleToken,
 } from './services/api';
 import type { AuthRole } from './services/api';
@@ -36,19 +41,22 @@ import { Navbar } from './components/Navbar';
 import { HeroSection } from './components/HeroSection';
 import { ModCard } from './components/ModCard';
 import { ModDetailModal } from './components/ModDetailModal';
-import { DeviceScanModal } from './components/DeviceScanModal';
 import { CommunityModal } from './components/CommunityModal';
 import { SafeModsModal } from './components/SafeModsModal';
+import { RealOnlineTerminal } from './components/RealOnlineTerminal';
 import { AdminAuthView } from './components/AdminAuthView';
 import { AdminDashboard } from './components/AdminDashboard';
 import { OwnerDashboard } from './components/OwnerDashboard';
 
-type AppView = 'store' | 'admin' | 'owner';
+type AppView = 'store' | 'admin' | 'owner' | 'terminal';
 
 function resolveViewFromLocation(): AppView {
   if (typeof window === 'undefined') return 'store';
   const pathname = window.location.pathname.toLowerCase();
   const queryView = new URLSearchParams(window.location.search).get('view');
+  if (pathname === '/terminal' || queryView === 'terminal') {
+    return 'terminal';
+  }
   if (pathname === '/owner' || pathname === '/ownerlayloch.html' || queryView === 'owner') {
     return 'owner';
   }
@@ -99,6 +107,45 @@ function detectHardware(): HardwareInfo {
   return { os, version, device, browser };
 }
 
+function getOrCreateDeviceId(deviceLabel: string): string {
+  try {
+    let deviceId = localStorage.getItem('gm_device_id');
+    if (!deviceId) {
+      deviceId = `${deviceLabel}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`.replace(
+        /\s+/g,
+        ''
+      );
+      localStorage.setItem('gm_device_id', deviceId);
+    }
+    return deviceId;
+  } catch {
+    return `${deviceLabel}-${Date.now()}`.replace(/\s+/g, '');
+  }
+}
+
+function clearDeviceActionMarkers() {
+  try {
+    localStorage.removeItem('gm_visited');
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (
+        k &&
+        (k.startsWith('gm_loved_') ||
+          k.startsWith('gm_rated_') ||
+          k.startsWith('gm_downloaded_'))
+      ) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      localStorage.removeItem(k);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function getCategoryIcon(iconName: string) {
   switch (iconName) {
     case 'fa-bolt':
@@ -121,6 +168,7 @@ export default function App() {
   const [view, setView] = useState<AppView>(() => resolveViewFromLocation());
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [sessionRole, setSessionRole] = useState<AuthRole | null>(null);
+  const [restoringAuth, setRestoringAuth] = useState<boolean>(() => Boolean(getSavedSession()));
 
   const [theme, setTheme] = useState<'dark' | 'light'>(() =>
     localStorage.getItem('gm_theme') === 'light' ? 'light' : 'dark'
@@ -136,6 +184,7 @@ export default function App() {
     global_loves: 0,
     global_ratings: 0,
     total_users: 0,
+    resetEpoch: 1,
     mods: {},
     logs: [],
   });
@@ -145,9 +194,9 @@ export default function App() {
   const [communityOpen, setCommunityOpen] = useState(false);
   const [safetyOpen, setSafetyOpen] = useState(false);
 
-  const [scanOpen, setScanOpen] = useState(false);
-  const [scanVerified, setScanVerified] = useState(false);
   const [hwInfo] = useState<HardwareInfo>(() => detectHardware());
+  const [deviceId] = useState<string>(() => getOrCreateDeviceId(hwInfo.device));
+  const userRecordIdRef = useRef<string>('');
 
   const [lovedIds, setLovedIds] = useState<Record<number, boolean>>({});
   const [ratedIds, setRatedIds] = useState<Record<number, boolean>>({});
@@ -186,6 +235,63 @@ export default function App() {
     return () => window.clearTimeout(hideTimer);
   }, [showLoader, view]);
 
+  // Restore saved Admin / Owner login across page reloads & navigation
+  useEffect(() => {
+    let active = true;
+    const preferredRole: AuthRole | undefined =
+      view === 'owner' ? 'owner' : view === 'admin' ? 'admin' : undefined;
+
+    // Already authenticated with sufficient role
+    if (sessionToken && sessionRole) {
+      if (preferredRole !== 'owner' || sessionRole === 'owner') {
+        setRestoringAuth(false);
+        return;
+      }
+    }
+
+    const saved = getSavedSession(preferredRole);
+    if (!saved) {
+      setRestoringAuth(false);
+      return;
+    }
+
+    setRestoringAuth(true);
+    const verifyTarget: AuthRole = preferredRole || saved.role;
+    verifyRoleToken(saved.token, verifyTarget)
+      .then((res) => {
+        if (!active) return;
+        if (res.ok && res.role) {
+          setSessionToken(saved.token);
+          setSessionRole(res.role);
+        } else if (!preferredRole || saved.role === preferredRole) {
+          clearSavedSessions(saved.role);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setRestoringAuth(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [view, sessionToken, sessionRole]);
+
+  function syncResetEpoch(nextEpoch?: number) {
+    if (typeof nextEpoch !== 'number' || nextEpoch <= 0) return;
+    try {
+      const prevEpoch = Number(localStorage.getItem('gm_reset_epoch') || '0');
+      if (prevEpoch !== 0 && prevEpoch !== nextEpoch) {
+        clearDeviceActionMarkers();
+        setLovedIds({});
+        setRatedIds({});
+      }
+      localStorage.setItem('gm_reset_epoch', String(nextEpoch));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   function addToast(type: ToastType, message: string) {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev, { id, type, message }]);
@@ -201,6 +307,7 @@ export default function App() {
         fetchMods(),
         fetchStats(),
       ]);
+      syncResetEpoch(st.resetEpoch);
       setSettings(cfg);
       setMods(modList);
       setStats(st);
@@ -228,12 +335,6 @@ export default function App() {
   useEffect(() => {
     void loadStoreData();
 
-    let deviceId = localStorage.getItem('gm_device_id');
-    if (!deviceId) {
-      deviceId = `${hwInfo.device}-${Date.now()}`.replace(/\s+/g, '');
-      localStorage.setItem('gm_device_id', deviceId);
-    }
-
     fetch('/api/auth-device', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -246,22 +347,54 @@ export default function App() {
     })
       .then((r) => r.json())
       .then((data) => {
-        if (data?.user?.name) setUserName(data.user.name);
+        if (data?.user?.id) {
+          userRecordIdRef.current = data.user.id;
+        }
+        const resolvedName = data?.user?.name || 'Guest';
+        if (data?.user?.name) setUserName(resolvedName);
+
+        // 1 device = 1 visit increment (enforced both client-side and server-side by deviceId)
+        fetch('/api/stats/visit', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userName: resolvedName, deviceId }),
+        })
+          .then((r) => r.json())
+          .then((visitRes) => {
+            if (visitRes?.counted) {
+              void fetchStats().then((fresh) => {
+                syncResetEpoch(fresh.resetEpoch);
+                setStats(fresh);
+              });
+            }
+          })
+          .catch(() => {});
       })
       .catch(() => {});
 
-    if (!localStorage.getItem('gm_visited')) {
-      localStorage.setItem('gm_visited', 'true');
-      fetch('/api/stats/visit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userName: 'Guest' }),
-      }).catch(() => {});
-    }
-
     const syncTimer = window.setInterval(() => {
-      fetchStats().then(setStats).catch(() => {});
+      fetchStats()
+        .then((fresh) => {
+          syncResetEpoch(fresh.resetEpoch);
+          setStats(fresh);
+        })
+        .catch(() => {});
     }, 5000);
+
+    const heartbeatTimer = window.setInterval(() => {
+      if (userRecordIdRef.current) {
+        void heartbeatDevice(userRecordIdRef.current).catch(() => {});
+      }
+    }, 20000);
+
+    const handlePageHide = () => {
+      if (!userRecordIdRef.current || !navigator.sendBeacon) return;
+      const payload = new Blob([JSON.stringify({ id: userRecordIdRef.current })], {
+        type: 'application/json',
+      });
+      navigator.sendBeacon('/api/user-offline', payload);
+    };
+    window.addEventListener('pagehide', handlePageHide);
 
     const slideCutoff = window.setTimeout(() => {
       setAutoSlideEnabled(false);
@@ -269,13 +402,22 @@ export default function App() {
 
     return () => {
       window.clearInterval(syncTimer);
+      window.clearInterval(heartbeatTimer);
+      window.removeEventListener('pagehide', handlePageHide);
       window.clearTimeout(slideCutoff);
     };
-  }, [hwInfo.device, hwInfo.version]);
+  }, [deviceId, hwInfo.device, hwInfo.version]);
 
   function navigateTo(target: AppView) {
     setView(target);
-    const nextPath = target === 'owner' ? '/owner' : target === 'admin' ? '/admin' : '/';
+    const nextPath =
+      target === 'owner'
+        ? '/owner'
+        : target === 'admin'
+        ? '/admin'
+        : target === 'terminal'
+        ? '/terminal'
+        : '/';
     window.history.pushState(null, '', nextPath);
   }
 
@@ -285,19 +427,11 @@ export default function App() {
       return;
     }
 
-    setScanVerified(false);
-    setScanOpen(true);
-
-    await new Promise((r) => window.setTimeout(r, 900));
-    setScanVerified(true);
-    await new Promise((r) => window.setTimeout(r, 700));
-    setScanOpen(false);
-
     try {
       const res = await fetch(`/api/stats/action/download/${mod.id}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userName }),
+        body: JSON.stringify({ userName, deviceId }),
       });
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
@@ -306,6 +440,7 @@ export default function App() {
       }
 
       const freshStats = await fetchStats();
+      syncResetEpoch(freshStats.resetEpoch);
       setStats(freshStats);
 
       if (mod.zipFile) {
@@ -342,9 +477,14 @@ export default function App() {
     await fetch(`/api/stats/action/love/${id}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userName }),
+      body: JSON.stringify({ userName, deviceId }),
     }).catch(() => {});
-    fetchStats().then(setStats).catch(() => {});
+    fetchStats()
+      .then((fresh) => {
+        syncResetEpoch(fresh.resetEpoch);
+        setStats(fresh);
+      })
+      .catch(() => {});
   }
 
   async function handleRate(id: number) {
@@ -358,9 +498,14 @@ export default function App() {
     await fetch(`/api/stats/action/rating/${id}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userName }),
+      body: JSON.stringify({ userName, deviceId }),
     }).catch(() => {});
-    fetchStats().then(setStats).catch(() => {});
+    fetchStats()
+      .then((fresh) => {
+        syncResetEpoch(fresh.resetEpoch);
+        setStats(fresh);
+      })
+      .catch(() => {});
   }
 
   async function handleShare(mod: ModItem) {
@@ -394,11 +539,18 @@ export default function App() {
         (sessionRole === 'admin' && settings?.adminPanelEnabled !== false))
   );
 
-  async function handleAuthenticated(tok: string, _email: string, role: AuthRole) {
+  async function handleAuthenticated(tok: string, email: string, role: AuthRole) {
     const verified = await verifyRoleToken(tok, role);
     if (verified.ok) {
+      const resolvedRole = verified.role || role;
       setSessionToken(tok);
-      setSessionRole(verified.role || role);
+      setSessionRole(resolvedRole);
+      saveRoleSession({
+        token: tok,
+        role: resolvedRole,
+        email: verified.email || email,
+        savedAt: Date.now(),
+      });
     }
   }
 
@@ -406,6 +558,7 @@ export default function App() {
     if (sessionToken) {
       await logoutApi(sessionToken).catch(() => {});
     }
+    clearSavedSessions();
     setSessionToken(null);
     setSessionRole(null);
   }
@@ -421,16 +574,9 @@ export default function App() {
             System Maintenance
           </p>
           <h1 className="font-display mb-2 text-2xl font-bold">Under Maintenance</h1>
-          <p className="mb-6 text-sm text-[var(--text-muted)]">
-            We are currently updating the LMOD-FREE terminal. Please check back shortly.
+          <p className="text-sm text-[var(--text-muted)]">
+            We are currently updating the LMOD-FREE platform. Please check back shortly.
           </p>
-          <button
-            type="button"
-            onClick={() => navigateTo('owner')}
-            className="rounded-lg bg-[var(--primary)] px-5 py-2.5 text-xs font-bold text-white transition hover:bg-[var(--primary-hover)] cursor-pointer"
-          >
-            Owner Control
-          </button>
         </div>
       </div>
     );
@@ -457,7 +603,16 @@ export default function App() {
       </div>
 
       {view === 'owner' ? (
-        canAccessOwner && sessionToken ? (
+        restoringAuth ? (
+          <div className="terminal-grid-bg flex min-h-screen items-center justify-center bg-[var(--bg-color)] p-6 text-center text-[var(--text-main)]">
+            <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--card-bg)] px-6 py-5">
+              <Terminal className="mx-auto mb-2 h-6 w-6 animate-pulse text-[var(--primary)]" />
+              <p className="font-mono-tabular text-xs font-bold text-red-400">
+                RESTORING OWNER SESSION...
+              </p>
+            </div>
+          </div>
+        ) : canAccessOwner && sessionToken ? (
           <OwnerDashboard
             token={sessionToken}
             onLogout={handleLogout}
@@ -481,7 +636,16 @@ export default function App() {
           />
         )
       ) : view === 'admin' ? (
-        canAccessAdmin && sessionToken ? (
+        restoringAuth ? (
+          <div className="terminal-grid-bg flex min-h-screen items-center justify-center bg-[var(--bg-color)] p-6 text-center text-[var(--text-main)]">
+            <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--card-bg)] px-6 py-5">
+              <Terminal className="mx-auto mb-2 h-6 w-6 animate-pulse text-[var(--primary)]" />
+              <p className="font-mono-tabular text-xs font-bold text-red-400">
+                RESTORING ADMIN SESSION...
+              </p>
+            </div>
+          </div>
+        ) : canAccessAdmin && sessionToken ? (
           <AdminDashboard
             token={sessionToken}
             onLogout={handleLogout}
@@ -500,6 +664,40 @@ export default function App() {
             onSwitchRole={(r) => navigateTo(r)}
           />
         )
+      ) : view === 'terminal' ? (
+        <div className="terminal-grid-bg min-h-screen bg-[var(--bg-color)] px-4 py-6 text-[var(--text-main)]">
+          <div className="mx-auto max-w-4xl space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--nav-bg)] px-4 py-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-red-500/45 bg-red-950/40">
+                  <Terminal className="h-4.5 w-4.5 text-[var(--primary)]" />
+                </div>
+                <div>
+                  <p className="font-mono-tabular text-[10px] font-semibold tracking-widest text-red-400 uppercase">
+                    DARKRED // STANDALONE TERMINAL
+                  </p>
+                  <h1 className="font-display text-lg font-bold leading-tight">
+                    Real Online Terminal
+                  </h1>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigateTo('store')}
+                className="rounded-lg border border-[var(--border)] bg-[var(--card-bg)] px-3.5 py-2 text-xs font-semibold text-[var(--text-main)] transition hover:border-[var(--primary)] cursor-pointer"
+              >
+                Back to Storefront
+              </button>
+            </div>
+
+            <RealOnlineTerminal
+              mode="embedded"
+              onOpenAdmin={() => navigateTo('admin')}
+              onOpenOwner={() => navigateTo('owner')}
+              titleLabel="DARKRED // REAL ONLINE TERMINAL"
+            />
+          </div>
+        </div>
       ) : (
         <div className="terminal-grid-bg min-h-screen pt-14">
           <LoadingScreen
@@ -518,8 +716,6 @@ export default function App() {
             theme={theme}
             onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
             onOpenCommunity={() => setCommunityOpen(true)}
-            onOpenAdmin={() => navigateTo('admin')}
-            onOpenOwner={() => navigateTo('owner')}
           />
 
           {settings?.announcement && (
@@ -660,8 +856,6 @@ export default function App() {
             onLove={handleLove}
             onShare={handleShare}
           />
-
-          <DeviceScanModal open={scanOpen} verified={scanVerified} hw={hwInfo} />
 
           <CommunityModal
             open={communityOpen}
