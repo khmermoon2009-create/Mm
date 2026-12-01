@@ -41,7 +41,7 @@ import {
   saveModApi,
   saveSettingsApi,
 } from '../services/api';
-import { getFlagEmoji, validateModInput } from '../utils/modUtils';
+import { deriveModTitleFromZipName, getFlagEmoji, validateModInput } from '../utils/modUtils';
 import { AnimatedNumber } from './AnimatedNumber';
 import { RealOnlineTerminal } from './RealOnlineTerminal';
 import { ZipUploader } from './ZipUploader';
@@ -747,6 +747,9 @@ export function AdminDashboard({
                     setZipFile(uploaded);
                     if (uploaded) {
                       setSize(uploaded.sizeFormatted);
+                      if (!title.trim()) {
+                        setTitle(deriveModTitleFromZipName(uploaded.originalName));
+                      }
                     }
                   }}
                 />

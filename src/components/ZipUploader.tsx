@@ -1,8 +1,24 @@
 import { useRef, useState } from 'react';
-import { AlertCircle, CheckCircle2, FileArchive, Trash2, UploadCloud } from 'lucide-react';
+import {
+  AlertCircle,
+  CheckCircle2,
+  FileArchive,
+  Gauge,
+  ShieldCheck,
+  Trash2,
+  UploadCloud,
+  X,
+} from 'lucide-react';
 import type { ZipPackageMeta } from '../types/mod';
 import { uploadZipWithProgress } from '../services/api';
-import { MAX_ZIP_UPLOAD_BYTES, isZipMagicBytes } from '../utils/modUtils';
+import type { ZipUploadProgress } from '../services/api';
+import {
+  MAX_ZIP_UPLOAD_BYTES,
+  formatEta,
+  formatFileSize,
+  formatUploadSpeed,
+  isZipMagicBytes,
+} from '../utils/modUtils';
 
 interface ZipUploaderProps {
   token: string;
@@ -12,9 +28,18 @@ interface ZipUploaderProps {
 
 export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [progress, setProgress] = useState(0);
+  const [activeFileName, setActiveFileName] = useState('');
+  const [progressInfo, setProgressInfo] = useState<ZipUploadProgress>({
+    percent: 0,
+    loadedBytes: 0,
+    totalBytes: 0,
+    speedBps: 0,
+    etaSec: 0,
+    stage: 'uploading',
+  });
   const [error, setError] = useState<string | null>(null);
 
   async function handleFile(file: File) {
@@ -47,14 +72,39 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
       return;
     }
 
-    setUploading(true);
-    setProgress(0);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
 
-    const res = await uploadZipWithProgress(token, file, (pct) => {
-      setProgress(pct);
+    setActiveFileName(file.name);
+    setUploading(true);
+    setProgressInfo({
+      percent: 0,
+      loadedBytes: 0,
+      totalBytes: file.size,
+      speedBps: 0,
+      etaSec: 0,
+      stage: 'hashing',
     });
 
+    const res = await uploadZipWithProgress(
+      token,
+      file,
+      (info) => {
+        setProgressInfo(info);
+      },
+      { signal: controller.signal }
+    );
+
+    if (abortRef.current === controller) {
+      abortRef.current = null;
+    }
     setUploading(false);
+
+    if (res.aborted) {
+      setError('Upload cancelled.');
+      return;
+    }
 
     if (!res.ok || !res.zipFile) {
       setError(res.error || 'Failed to upload .zip file.');
@@ -63,6 +113,17 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
 
     onChange(res.zipFile);
   }
+
+  function handleCancelUpload() {
+    abortRef.current?.abort();
+  }
+
+  const stageLabel =
+    progressInfo.stage === 'hashing'
+      ? 'Verifying SHA-256 & header...'
+      : progressInfo.stage === 'finalizing'
+      ? 'Finalizing .zip archive...'
+      : 'Turbo binary upload...';
 
   return (
     <div className="space-y-2.5">
@@ -80,7 +141,7 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
         }}
       />
 
-      {value ? (
+      {value && !uploading ? (
         <div
           data-testid="uploaded-zip-card"
           className="rounded-lg border border-emerald-500/40 bg-emerald-950/20 p-3.5"
@@ -98,11 +159,17 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
                   </p>
                 </div>
                 <p className="font-mono-tabular mt-0.5 text-xs text-[var(--text-muted)]">
-                  {value.sizeFormatted} · {value.entryCount}{' '}
-                  {value.entryCount === 1 ? 'file' : 'files'} inside archive
+                  {value.sizeFormatted} ({value.sizeBytes.toLocaleString()} bytes) ·{' '}
+                  {value.entryCount} {value.entryCount === 1 ? 'file' : 'files'} inside archive
                 </p>
+                {value.sha256 && (
+                  <p className="font-mono-tabular mt-1 flex items-center gap-1.5 truncate text-[11px] text-emerald-400/90">
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">SHA-256: {value.sha256}</span>
+                  </p>
+                )}
                 {value.entriesPreview.length > 0 && (
-                  <p className="font-mono-tabular mt-1.5 truncate text-[11px] text-[var(--text-muted)]">
+                  <p className="font-mono-tabular mt-1 truncate text-[11px] text-[var(--text-muted)]">
                     {value.entriesPreview.slice(0, 4).join(' · ')}
                     {value.entryCount > 4 ? ` · +${value.entryCount - 4} more` : ''}
                   </p>
@@ -146,33 +213,74 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
           }}
           className={`rounded-lg border border-dashed p-5 text-center transition ${
             dragging
-              ? 'border-[var(--primary)] bg-red-950/25'
+              ? 'border-[var(--primary)] bg-red-950/25 shadow-[0_0_24px_rgba(220,38,38,0.18)]'
               : 'border-[var(--border-strong)] bg-[var(--bg-color)]'
           }`}
         >
-          <UploadCloud className="mx-auto mb-2 h-8 w-8 text-[var(--primary)]" />
-          <p className="text-sm font-semibold">
-            {uploading ? `Uploading .zip package (${progress}%)...` : 'Drop a .zip file here'}
-          </p>
-          <p className="mt-1 text-xs text-[var(--text-muted)]">
-            Supports verified .zip archives up to 1 GB
-          </p>
-
           {uploading ? (
-            <progress
-              value={progress}
-              max={100}
-              className="mx-auto mt-3 block h-2 w-full max-w-xs overflow-hidden rounded-full bg-[var(--border)] [&::-moz-progress-bar]:bg-[var(--primary)] [&::-webkit-progress-bar]:bg-[var(--border)] [&::-webkit-progress-value]:bg-[var(--primary)]"
-            />
+            <div className="mx-auto max-w-md space-y-3 text-left">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Gauge className="h-4 w-4 shrink-0 animate-pulse text-[var(--primary)]" />
+                  <span className="truncate text-xs font-bold text-[var(--text-main)]">
+                    {activeFileName || 'archive.zip'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCancelUpload}
+                  aria-label="Cancel .zip upload"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-red-500/40 bg-red-950/40 px-2 py-1 text-[11px] font-semibold text-red-300 transition hover:bg-red-600 hover:text-white cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                  Cancel
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between font-mono-tabular text-xs">
+                <span className="text-[var(--text-muted)]">{stageLabel}</span>
+                <span className="font-bold text-red-400">{progressInfo.percent}%</span>
+              </div>
+
+              <progress
+                value={progressInfo.percent}
+                max={100}
+                className="block h-2.5 w-full overflow-hidden rounded-full border border-[var(--border)] bg-black/50 [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-gradient-to-r [&::-moz-progress-bar]:from-red-800 [&::-moz-progress-bar]:via-red-600 [&::-moz-progress-bar]:to-rose-400 [&::-webkit-progress-bar]:bg-black/50 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-gradient-to-r [&::-webkit-progress-value]:from-red-800 [&::-webkit-progress-value]:via-red-600 [&::-webkit-progress-value]:to-rose-400"
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                <span>
+                  {formatFileSize(progressInfo.loadedBytes)} /{' '}
+                  {formatFileSize(progressInfo.totalBytes)}
+                </span>
+                <span>
+                  {progressInfo.speedBps > 0
+                    ? `${formatUploadSpeed(progressInfo.speedBps)}${
+                        progressInfo.etaSec > 0
+                          ? ` · ETA ${formatEta(progressInfo.etaSec)}`
+                          : ''
+                      }`
+                    : 'Streaming...'}
+                </span>
+              </div>
+            </div>
           ) : (
-            <button
-              type="button"
-              onClick={() => inputRef.current?.click()}
-              className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-bold text-white transition hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap"
-            >
-              <FileArchive className="h-3.5 w-3.5" />
-              Choose .zip File
-            </button>
+            <>
+              <UploadCloud className="mx-auto mb-2 h-8 w-8 text-[var(--primary)]" />
+              <p className="text-sm font-semibold">Drop a .zip file here</p>
+              <p className="mt-1 text-xs text-[var(--text-muted)]">
+                High-speed turbo stream · Verified .zip archives up to 1 GB
+              </p>
+
+              <button
+                type="button"
+                onClick={() => inputRef.current?.click()}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-bold text-white transition hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap"
+              >
+                <FileArchive className="h-3.5 w-3.5" />
+                Choose .zip File
+              </button>
+            </>
           )}
         </div>
       )}

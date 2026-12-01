@@ -49,7 +49,12 @@ import {
   saveSettingsApi,
   toggleBlockUserApi,
 } from '../services/api';
-import { getFlagEmoji, isSafeHttpUrl, validateModInput } from '../utils/modUtils';
+import {
+  deriveModTitleFromZipName,
+  getFlagEmoji,
+  isSafeHttpUrl,
+  validateModInput,
+} from '../utils/modUtils';
 import { RealOnlineTerminal } from './RealOnlineTerminal';
 import { ZipUploader } from './ZipUploader';
 
@@ -1381,7 +1386,12 @@ export function OwnerDashboard({
                   value={modZipFile}
                   onChange={(uploaded) => {
                     setModZipFile(uploaded);
-                    if (uploaded) setModSize(uploaded.sizeFormatted);
+                    if (uploaded) {
+                      setModSize(uploaded.sizeFormatted);
+                      if (!modTitle.trim()) {
+                        setModTitle(deriveModTitleFromZipName(uploaded.originalName));
+                      }
+                    }
                   }}
                 />
               ) : (
