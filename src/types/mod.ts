@@ -73,14 +73,23 @@ export interface ActivityLogItem {
   msg: string;
 }
 
+export interface DeviceActionLedger {
+  visitedDevices: string[];
+  downloadedByDevice: Record<string, string[]>;
+  lovedByDevice: Record<string, string[]>;
+  ratedByDevice: Record<string, string[]>;
+}
+
 export interface StatsData {
   visits: number;
   global_downloads: number;
   global_loves: number;
   global_ratings: number;
   total_users: number;
+  resetEpoch?: number;
   mods: Record<string, ModStatsEntry>;
   logs: ActivityLogItem[];
+  deviceLedger?: DeviceActionLedger;
 }
 
 export interface UserDevice {
@@ -93,6 +102,26 @@ export interface UserDevice {
   online: boolean;
   isBlocked: boolean;
   lastSeen: number;
+}
+
+export interface TerminalStatusResponse {
+  onlineCount: number;
+  totalDevices: number;
+  dbBackend: 'mongodb' | 'local';
+  uptimeSec: number;
+  visits: number;
+  downloads: number;
+  loves: number;
+  ratings: number;
+  modsCount: number;
+  onlineDevices: Array<{
+    name: string;
+    device: string;
+    version: string;
+    country: string;
+    lastSeen: number;
+  }>;
+  logs: ActivityLogItem[];
 }
 
 export interface HardwareInfo {
