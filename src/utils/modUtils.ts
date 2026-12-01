@@ -1,6 +1,102 @@
 import type { DeviceActionLedger, ModItem } from '../types/mod';
 
 export const MAX_ZIP_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1 GB
+export const FAST_RAW_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024; // 8 MB single-shot threshold
+export const DEFAULT_ZIP_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks for parallel upload
+
+export interface ZipChunkDescriptor {
+  index: number;
+  start: number;
+  end: number;
+}
+
+export interface ZipUploadPlan {
+  mode: 'raw' | 'chunked';
+  chunkSize: number;
+  totalChunks: number;
+  chunks: ZipChunkDescriptor[];
+}
+
+export function planZipUploadChunks(
+  fileSize: number,
+  chunkSize = DEFAULT_ZIP_CHUNK_BYTES
+): ZipUploadPlan {
+  if (!Number.isFinite(fileSize) || fileSize <= 0) {
+    return { mode: 'raw', chunkSize, totalChunks: 0, chunks: [] };
+  }
+  if (fileSize <= FAST_RAW_UPLOAD_THRESHOLD_BYTES) {
+    return {
+      mode: 'raw',
+      chunkSize: fileSize,
+      totalChunks: 1,
+      chunks: [{ index: 0, start: 0, end: fileSize }],
+    };
+  }
+  const safeChunk = Math.max(512 * 1024, Math.min(chunkSize, FAST_RAW_UPLOAD_THRESHOLD_BYTES));
+  const totalChunks = Math.ceil(fileSize / safeChunk);
+  const chunks: ZipChunkDescriptor[] = [];
+  for (let i = 0; i < totalChunks; i++) {
+    const start = i * safeChunk;
+    const end = Math.min(fileSize, start + safeChunk);
+    chunks.push({ index: i, start, end });
+  }
+  return { mode: 'chunked', chunkSize: safeChunk, totalChunks, chunks };
+}
+
+export function formatUploadSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '0 KB/s';
+  if (bytesPerSec < 1024) return `${Math.round(bytesPerSec)} B/s`;
+  const kb = bytesPerSec / 1024;
+  if (kb < 1024) return `${kb.toFixed(0)} KB/s`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB/s`;
+  const gb = mb / 1024;
+  return `${gb.toFixed(2)} GB/s`;
+}
+
+export function formatEta(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '0s';
+  const rounded = Math.ceil(seconds);
+  if (rounded < 60) return `${rounded}s`;
+  const mins = Math.floor(rounded / 60);
+  const remSec = rounded % 60;
+  if (mins < 60) return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hrs}h ${remMins}m`;
+}
+
+export function deriveModTitleFromZipName(filename: string): string {
+  const base = (filename.split(/[\\/]/).pop() || '')
+    .replace(/\.zip$/i, '')
+    .replace(/[-_]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!base) return 'Mod Package';
+  return base
+    .split(' ')
+    .map((word) => (word.length > 0 ? word[0].toUpperCase() + word.slice(1) : ''))
+    .join(' ');
+}
+
+/**
+ * Computes SHA-256 over up to the first 4 MB of a file (matching VaultDrop Pro's instant hash preview).
+ */
+export async function computeFastFileSha256(file: Blob): Promise<string> {
+  try {
+    if (typeof globalThis.crypto === 'undefined' || !globalThis.crypto.subtle) {
+      return '';
+    }
+    const slice = file.slice(0, 4 * 1024 * 1024);
+    const buffer = await slice.arrayBuffer();
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', buffer);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } catch {
+    return '';
+  }
+}
 
 export function createEmptyDeviceLedger(): DeviceActionLedger {
   return {

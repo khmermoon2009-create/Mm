@@ -16,6 +16,11 @@ import {
   validateModInput,
   crc32,
   buildZipArchive,
+  planZipUploadChunks,
+  formatUploadSpeed,
+  formatEta,
+  deriveModTitleFromZipName,
+  computeFastFileSha256,
 } from './modUtils';
 import type { ModItem } from '../types/mod';
 
@@ -232,5 +237,41 @@ test('1-per-device deduplication counts visit, download, love, and rating only o
   assert.equal(recordUniqueDeviceModAction(ledger, 'rating', 'dev-1', '101'), true);
   assert.equal(recordUniqueDeviceModAction(ledger, 'rating', 'dev-1', '101'), false);
 });
+
+test('planZipUploadChunks selects raw mode <= 8MB and parallel 4MB chunks > 8MB', () => {
+  const smallPlan = planZipUploadChunks(2 * 1024 * 1024);
+  assert.equal(smallPlan.mode, 'raw');
+  assert.equal(smallPlan.totalChunks, 1);
+  assert.deepEqual(smallPlan.chunks, [{ index: 0, start: 0, end: 2 * 1024 * 1024 }]);
+
+  const largeSize = 10 * 1024 * 1024 + 500;
+  const largePlan = planZipUploadChunks(largeSize);
+  assert.equal(largePlan.mode, 'chunked');
+  assert.equal(largePlan.totalChunks, 3);
+  assert.equal(largePlan.chunks[0].start, 0);
+  assert.equal(largePlan.chunks[0].end, 4 * 1024 * 1024);
+  assert.equal(largePlan.chunks[2].start, 8 * 1024 * 1024);
+  assert.equal(largePlan.chunks[2].end, largeSize);
+});
+
+test('formatUploadSpeed, formatEta, and deriveModTitleFromZipName format cleanly', () => {
+  assert.equal(formatUploadSpeed(0), '0 KB/s');
+  assert.equal(formatUploadSpeed(512 * 1024), '512 KB/s');
+  assert.equal(formatUploadSpeed(25.5 * 1024 * 1024), '25.5 MB/s');
+
+  assert.equal(formatEta(0), '0s');
+  assert.equal(formatEta(14.2), '15s');
+  assert.equal(formatEta(75), '1m 15s');
+
+  assert.equal(deriveModTitleFromZipName('ultra-mod_menu_v2.zip'), 'Ultra Mod Menu V2');
+  assert.equal(deriveModTitleFromZipName('.zip'), 'Mod Package');
+});
+
+test('computeFastFileSha256 computes valid 64-char hex digest', async () => {
+  const blob = new Blob([new TextEncoder().encode('lmod-free-fast-zip')]);
+  const hash = await computeFastFileSha256(blob);
+  assert.match(hash, /^[a-f0-9]{64}$/);
+});
+
 
 
