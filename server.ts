@@ -17,11 +17,17 @@ import type {
   ZipPackageMeta,
 } from './src/types/mod.ts';
 import {
+  MAX_ZIP_UPLOAD_BYTES,
   buildZipArchive,
+  createEmptyDeviceLedger,
+  ensureDeviceLedger,
+  findZipEocd,
   formatFileSize,
-  inspectZipCentralDirectory,
   isSafeHttpUrl,
   isZipMagicBytes,
+  parseCentralDirectoryEntries,
+  recordUniqueDeviceModAction,
+  recordUniqueDeviceVisit,
   sanitizeZipFilename,
   validateModInput,
 } from './src/utils/modUtils.ts';
@@ -30,15 +36,30 @@ import type { ZipBuildEntry } from './src/utils/modUtils.ts';
 const PORT = Number(process.env.PORT || 3000);
 const ROOT_DIR = process.cwd();
 const DATA_DIR = path.resolve(ROOT_DIR, 'data');
-const UPLOADS_DIR = process.env.UPLOADS_DIR
-  ? path.resolve(process.env.UPLOADS_DIR)
+const requestedUploadsDir = process.env.UPLOADS_DIR?.trim()
+  ? path.resolve(process.env.UPLOADS_DIR.trim())
   : path.resolve(ROOT_DIR, 'uploads');
+
+function resolveWritableUploadsDir(preferred: string): string {
+  try {
+    fs.mkdirSync(preferred, { recursive: true });
+    return preferred;
+  } catch (err) {
+    const fallback = path.resolve(ROOT_DIR, 'uploads');
+    console.warn(
+      `UPLOADS_DIR "${preferred}" is not writable (${err instanceof Error ? err.message : err}); falling back to "${fallback}".`
+    );
+    fs.mkdirSync(fallback, { recursive: true });
+    return fallback;
+  }
+}
+
 const DB_PATH = path.resolve(DATA_DIR, 'db.json');
 const CREDENTIALS_PATH = path.resolve(DATA_DIR, 'credentials.json');
 const LEGACY_ADMIN_PATH = path.resolve(DATA_DIR, 'admin.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
-fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+const UPLOADS_DIR = resolveWritableUploadsDir(requestedUploadsDir);
 
 type AuthRole = 'admin' | 'owner';
 
@@ -68,10 +89,25 @@ interface SessionPayload {
   exp: number;
 }
 
-const TOKEN_SECRET =
-  process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length > 0
-    ? process.env.JWT_SECRET.trim()
-    : crypto.randomBytes(32).toString('hex');
+function resolveTokenSecret(): string {
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET.trim().length > 0) {
+    return process.env.JWT_SECRET.trim();
+  }
+  const secretPath = path.resolve(DATA_DIR, '.token_secret');
+  try {
+    if (fs.existsSync(secretPath)) {
+      const existing = fs.readFileSync(secretPath, 'utf-8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretPath, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const TOKEN_SECRET = resolveTokenSecret();
 
 const revokedTokens = new Set<string>();
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
@@ -84,41 +120,6 @@ let mongoGridFs: GridFSBucket | null = null;
 let dbBackend: 'mongodb' | 'local' = 'local';
 
 function createInitialDatabase(): DatabaseSchema {
-  const now = Date.now();
-  const sampleStoredName = 'seed-lmod-sandbox-menu-v2.zip';
-  const sampleZipPath = path.resolve(UPLOADS_DIR, sampleStoredName);
-
-  const encoder = new TextEncoder();
-  const sampleZipUint8 = buildZipArchive([
-    {
-      name: 'README.txt',
-      data: encoder.encode('LMOD-FREE Verified Mod Package\nVersion: 2.4\nAuthor: Loch\n'),
-    },
-    {
-      name: 'config/mod_settings.json',
-      data: encoder.encode('{"godMode":true,"unlimitedAmmo":true,"fpsUnlock":120}\n'),
-    },
-    {
-      name: 'scripts/loader.lua',
-      data: encoder.encode('-- LMOD-FREE Package Entry\nprint("Loaded safely")\n'),
-    },
-  ]);
-  const sampleZipBuf = Buffer.from(sampleZipUint8);
-
-  if (!fs.existsSync(sampleZipPath)) {
-    fs.writeFileSync(sampleZipPath, sampleZipBuf);
-  }
-
-  const zipMeta: ZipPackageMeta = {
-    storedName: sampleStoredName,
-    originalName: 'DudeTheftWars_LMOD_v2.4.zip',
-    sizeBytes: sampleZipBuf.length,
-    sizeFormatted: formatFileSize(sampleZipBuf.length),
-    entryCount: 3,
-    entriesPreview: ['README.txt', 'config/mod_settings.json', 'scripts/loader.lua'],
-    uploadedAt: now - 3600_000,
-  };
-
   return {
     settings: {
       maintenance: false,
@@ -131,8 +132,8 @@ function createInitialDatabase(): DatabaseSchema {
       heroSubtitle:
         'Discover, download, and manage verified .zip game mod packages for your favorite titles.',
       loaderTitle: 'Welcome to LMOD-FREE',
-      loaderSubtitle: 'Your premium destination for game mods & .zip packages',
-      loaderImage: 'https://cdn-icons-png.flaticon.com/512/2666/2666505.png',
+      loaderSubtitle: 'Your DarkRed Terminal destination for verified .zip game mods',
+      loaderImage: '',
       safePromise:
         "Every mod on LMOD-FREE is made or reviewed by Loch's team before it goes online. They are safe to use: no virus, no malware, no spyware, and nothing that steals your data. Our mods never ask for your passwords, your bank details or any payment.",
       safeRules:
@@ -148,7 +149,7 @@ function createInitialDatabase(): DatabaseSchema {
           name: 'Mods Channel',
           url: 'https://t.me/ChiefMods',
           icon: 'fa-telegram',
-          color: '#229ED9',
+          color: '#dc2626',
           image: '',
         },
         {
@@ -156,84 +157,50 @@ function createInitialDatabase(): DatabaseSchema {
           name: 'YouTube Showcase',
           url: 'https://youtube.com/@lmod',
           icon: 'fa-youtube',
-          color: '#ff0000',
+          color: '#ef4444',
           image: '',
         },
       ],
     },
-    mods: [
-      {
-        id: now - 3600_000,
-        title: 'Sandbox Ultimate Menu v2.4',
-        game: 'Dude Theft Wars',
-        category: 'action',
-        desc: 'Complete floating mod menu packaged as a verified .zip archive with custom configs, 120 FPS unlocker, and sandbox vehicle spawner.',
-        img: 'https://images.unsplash.com/photo-1542751371-adc38448a05e?auto=format&fit=crop&w=900&q=80',
-        images: [
-          'https://images.unsplash.com/photo-1542751371-adc38448a05e?auto=format&fit=crop&w=900&q=80',
-          'https://images.unsplash.com/photo-1511512578047-dfb367046420?auto=format&fit=crop&w=900&q=80',
-        ],
-        author: 'Loch',
-        version: '2.4',
-        size: zipMeta.sizeFormatted,
-        badge: 'FEATURED',
-        features: [
-          'Direct verified .zip archive download',
-          '120 FPS performance preset included',
-          'Custom vehicle & item spawner config',
-          'Zero root required',
-        ],
-        youtubeUrl: '',
-        downloadUrl: `/api/mods/${now - 3600_000}/download`,
-        zipFile: zipMeta,
-      },
-      {
-        id: now - 5400_000,
-        title: 'PULA V8.3 MOD MENU V1',
-        game: 'PULA',
-        category: 'action',
-        desc: "Theres Alot Features I Can't Write All So Test Your Self",
-        img: 'https://images.unsplash.com/photo-1614680376573-df3480f0c6ff?q=80&w=600&auto=format&fit=crop',
-        images: [
-          'https://images.unsplash.com/photo-1614680376573-df3480f0c6ff?q=80&w=600&auto=format&fit=crop',
-          'https://images.unsplash.com/photo-1542751371-adc38448a05e?q=80&w=600&auto=format&fit=crop',
-          'https://images.unsplash.com/photo-1552820728-8b83bb6b773f?q=80&w=600&auto=format&fit=crop',
-        ],
-        author: 'Loch',
-        version: '8.3',
-        size: '15MB',
-        badge: 'TRENDING',
-        features: [
-          "ONE-TAP MAP TELEPORT — tap anywhere on the map, you're there.",
-          'SKY PRISON — lift the entire city into the air.',
-          'STATUE MODE — freeze every enemy mid-step',
-        ],
-        youtubeUrl: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
-        downloadUrl:
-          'https://www.mediafire.com/file/no7zoqag9ssefpy/PULA_V8.3_MOD_MENU_V1.apk/file',
-        zipFile: null,
-      },
-    ],
+    mods: [],
     stats: {
-      visits: 142,
-      global_downloads: 86,
-      global_loves: 34,
-      global_ratings: 29,
+      visits: 0,
+      global_downloads: 0,
+      global_loves: 0,
+      global_ratings: 0,
       total_users: 0,
-      mods: {
-        [String(now - 3600_000)]: { downloads: 54, loves: 21, ratings: 18 },
-        [String(now - 5400_000)]: { downloads: 32, loves: 13, ratings: 11 },
-      },
-      logs: [
-        {
-          type: 'upload',
-          time: new Date(now - 3600_000).toLocaleTimeString(),
-          msg: 'Uploaded DudeTheftWars_LMOD_v2.4.zip package',
-        },
-      ],
+      resetEpoch: 1,
+      mods: {},
+      logs: [],
+      deviceLedger: createEmptyDeviceLedger(),
     },
     users: [],
   };
+}
+
+function normalizeDatabase(raw: DatabaseSchema): DatabaseSchema {
+  if (!raw.stats) {
+    raw.stats = {
+      visits: 0,
+      global_downloads: 0,
+      global_loves: 0,
+      global_ratings: 0,
+      total_users: 0,
+      resetEpoch: 1,
+      mods: {},
+      logs: [],
+      deviceLedger: createEmptyDeviceLedger(),
+    };
+  }
+  raw.stats.deviceLedger = ensureDeviceLedger(raw.stats.deviceLedger);
+  if (typeof raw.stats.resetEpoch !== 'number') {
+    raw.stats.resetEpoch = 1;
+  }
+  if (!Array.isArray(raw.mods)) raw.mods = [];
+  if (!Array.isArray(raw.users)) raw.users = [];
+  if (!Array.isArray(raw.stats.logs)) raw.stats.logs = [];
+  if (!raw.stats.mods || typeof raw.stats.mods !== 'object') raw.stats.mods = {};
+  return raw;
 }
 
 function loadLocalDb(): DatabaseSchema {
@@ -244,7 +211,7 @@ function loadLocalDb(): DatabaseSchema {
   }
   try {
     const raw = fs.readFileSync(DB_PATH, 'utf-8');
-    return JSON.parse(raw) as DatabaseSchema;
+    return normalizeDatabase(JSON.parse(raw) as DatabaseSchema);
   } catch {
     const seeded = createInitialDatabase();
     fs.writeFileSync(DB_PATH, JSON.stringify(seeded, null, 2));
@@ -268,7 +235,7 @@ async function initMongoIfConfigured(): Promise<void> {
 
     const existingState = await mongoStateColl.findOne({ _id: 'global' });
     if (existingState?.data) {
-      db = existingState.data;
+      db = normalizeDatabase(existingState.data);
     } else {
       await mongoStateColl.updateOne(
         { _id: 'global' },
@@ -492,7 +459,7 @@ const uploadStorage = multer.diskStorage({
 const uploadZipMiddleware = multer({
   storage: uploadStorage,
   limits: {
-    fileSize: 100 * 1024 * 1024,
+    fileSize: MAX_ZIP_UPLOAD_BYTES,
     files: 1,
   },
   fileFilter: (_req, file, cb) => {
@@ -511,12 +478,60 @@ const uploadZipMiddleware = multer({
   },
 });
 
+function inspectZipFileOnDisk(
+  filePath: string,
+  fileSize: number
+): { validMagic: boolean; validArchive: boolean; entryCount: number; entriesPreview: string[] } {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const header = new Uint8Array(4);
+    const headerRead = fs.readSync(fd, header, 0, 4, 0);
+    if (headerRead < 4 || !isZipMagicBytes(header)) {
+      return { validMagic: false, validArchive: false, entryCount: 0, entriesPreview: [] };
+    }
+
+    const tailSize = Math.min(fileSize, 70 * 1024);
+    const tailStart = Math.max(0, fileSize - tailSize);
+    const tailBuf = new Uint8Array(tailSize);
+    fs.readSync(fd, tailBuf, 0, tailSize, tailStart);
+
+    const eocd = findZipEocd(tailBuf);
+    if (!eocd) {
+      return { validMagic: true, validArchive: false, entryCount: 0, entriesPreview: [] };
+    }
+
+    // Handle Zip64 sentinel or standard EOCD offsets without reading entire 1GB file
+    if (eocd.cdOffset === 0xffffffff || eocd.totalEntries === 0xffff) {
+      return { validMagic: true, validArchive: true, entryCount: eocd.totalEntries, entriesPreview: [] };
+    }
+
+    if (eocd.cdOffset + eocd.cdSize > fileSize) {
+      return { validMagic: true, validArchive: false, entryCount: 0, entriesPreview: [] };
+    }
+
+    const cdReadLen = Math.min(eocd.cdSize, 2 * 1024 * 1024);
+    const cdBuf = new Uint8Array(cdReadLen);
+    fs.readSync(fd, cdBuf, 0, cdReadLen, eocd.cdOffset);
+    const entriesPreview = parseCentralDirectoryEntries(cdBuf, eocd.totalEntries, 8);
+
+    return {
+      validMagic: true,
+      validArchive: true,
+      entryCount: eocd.totalEntries,
+      entriesPreview,
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function collectRenderProjectEntries(): ZipBuildEntry[] {
   const entries: ZipBuildEntry[] = [];
   const rootFiles = [
     'package.json',
     'package-lock.json',
     'render.yaml',
+    '.npmrc',
     '.env.example',
     '.gitignore',
     'index.html',
@@ -869,8 +884,8 @@ async function startServer() {
       }
 
       try {
-        const fileBytes = fs.readFileSync(storedPath);
-        if (!isZipMagicBytes(fileBytes)) {
+        const inspection = inspectZipFileOnDisk(storedPath, file.size);
+        if (!inspection.validMagic) {
           fs.unlinkSync(storedPath);
           res
             .status(400)
@@ -878,14 +893,13 @@ async function startServer() {
           return;
         }
 
-        const inspection = inspectZipCentralDirectory(fileBytes, 8);
-        if (!inspection.valid) {
+        if (!inspection.validArchive) {
           fs.unlinkSync(storedPath);
           res.status(400).json({ error: 'Corrupted or incomplete .zip archive.' });
           return;
         }
 
-        // Persist in MongoDB GridFS if active (survives Render ephemeral disk restarts)
+        // Stream directly into MongoDB GridFS (handles up to 1 GB without loading into RAM)
         if (mongoGridFs && dbBackend === 'mongodb') {
           await new Promise<void>((resolve, reject) => {
             const uploadStream = mongoGridFs!.openUploadStream(storedBasename, {
@@ -893,7 +907,7 @@ async function startServer() {
             });
             uploadStream.on('finish', () => resolve());
             uploadStream.on('error', reject);
-            uploadStream.end(fileBytes);
+            fs.createReadStream(storedPath).pipe(uploadStream);
           });
         }
 
@@ -1236,20 +1250,69 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  function resolveClientDeviceKey(req: Request): string {
+    const bodyDeviceId =
+      typeof req.body?.deviceId === 'string' ? req.body.deviceId.trim().slice(0, 128) : '';
+    if (bodyDeviceId) return bodyDeviceId;
+    const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '';
+    const ip = req.ip || 'unknown';
+    return `fp-${crypto.createHash('sha256').update(`${ip}|${ua}`).digest('hex').slice(0, 20)}`;
+  }
+
+  app.get('/api/terminal', (_req, res) => {
+    const now = Date.now();
+    const onlineDevices = db.users
+      .filter((u) => Boolean(u.online && !u.isBlocked && now - u.lastSeen < 120_000))
+      .map((u) => ({
+        name: u.name,
+        device: u.device,
+        version: u.version,
+        country: u.country,
+        lastSeen: u.lastSeen,
+      }));
+
+    res.json({
+      onlineCount: onlineDevices.length,
+      totalDevices: db.users.length,
+      dbBackend,
+      uptimeSec: Math.round(process.uptime()),
+      visits: db.stats.visits,
+      downloads: db.stats.global_downloads,
+      loves: db.stats.global_loves,
+      ratings: db.stats.global_ratings,
+      modsCount: db.mods.length,
+      onlineDevices,
+      logs: db.stats.logs.slice(0, 30),
+    });
+  });
+
   app.get('/api/stats', (_req, res) => {
     res.json({
-      ...db.stats,
+      visits: db.stats.visits,
+      global_downloads: db.stats.global_downloads,
+      global_loves: db.stats.global_loves,
+      global_ratings: db.stats.global_ratings,
       total_users: db.users.length,
+      resetEpoch: db.stats.resetEpoch ?? 1,
+      mods: db.stats.mods,
+      logs: db.stats.logs,
     });
   });
 
   app.post('/api/stats/visit', (req, res) => {
-    db.stats.visits += 1;
-    const userName =
-      typeof req.body?.userName === 'string' ? req.body.userName.slice(0, 40) : 'Guest';
-    pushLog('visit', `${userName} visited LMOD-FREE`);
-    saveDb();
-    res.json({ ok: true });
+    const deviceKey = resolveClientDeviceKey(req);
+    const ledger = ensureDeviceLedger(db.stats.deviceLedger);
+    db.stats.deviceLedger = ledger;
+
+    const counted = recordUniqueDeviceVisit(ledger, deviceKey);
+    if (counted) {
+      db.stats.visits += 1;
+      const userName =
+        typeof req.body?.userName === 'string' ? req.body.userName.slice(0, 40) : 'Guest';
+      pushLog('visit', `${userName} visited LMOD-FREE`);
+      saveDb();
+    }
+    res.json({ ok: true, counted });
   });
 
   app.post('/api/stats/log', (req, res) => {
@@ -1278,35 +1341,47 @@ async function startServer() {
 
     const userName =
       typeof req.body?.userName === 'string' ? req.body.userName.slice(0, 40) : 'Guest';
+    const deviceKey = resolveClientDeviceKey(req);
+    const ledger = ensureDeviceLedger(db.stats.deviceLedger);
+    db.stats.deviceLedger = ledger;
 
     if (actionType === 'download') {
       if (!db.settings.downloadsEnabled) {
         res.status(403).json({ error: 'Downloads are temporarily disabled by Owner.' });
         return;
       }
-      db.stats.global_downloads += 1;
-      db.stats.mods[modId].downloads += 1;
-      pushLog('download', `${userName} downloaded "${mod.title}"`);
-      saveDb();
-      res.json({ ok: true, counted: true });
+      const counted = recordUniqueDeviceModAction(ledger, 'download', deviceKey, modId);
+      if (counted) {
+        db.stats.global_downloads += 1;
+        db.stats.mods[modId].downloads += 1;
+        pushLog('download', `${userName} downloaded "${mod.title}"`);
+        saveDb();
+      }
+      res.json({ ok: true, counted });
       return;
     }
 
     if (actionType === 'love') {
-      db.stats.global_loves += 1;
-      db.stats.mods[modId].loves += 1;
-      pushLog('love', `${userName} loved "${mod.title}"`);
-      saveDb();
-      res.json({ ok: true });
+      const counted = recordUniqueDeviceModAction(ledger, 'love', deviceKey, modId);
+      if (counted) {
+        db.stats.global_loves += 1;
+        db.stats.mods[modId].loves += 1;
+        pushLog('love', `${userName} loved "${mod.title}"`);
+        saveDb();
+      }
+      res.json({ ok: true, counted });
       return;
     }
 
     if (actionType === 'rating') {
-      db.stats.global_ratings += 1;
-      db.stats.mods[modId].ratings += 1;
-      pushLog('rating', `${userName} rated "${mod.title}"`);
-      saveDb();
-      res.json({ ok: true });
+      const counted = recordUniqueDeviceModAction(ledger, 'rating', deviceKey, modId);
+      if (counted) {
+        db.stats.global_ratings += 1;
+        db.stats.mods[modId].ratings += 1;
+        pushLog('rating', `${userName} rated "${mod.title}"`);
+        saveDb();
+      }
+      res.json({ ok: true, counted });
       return;
     }
 
@@ -1330,6 +1405,8 @@ async function startServer() {
     db.stats.global_ratings = 0;
     db.stats.mods = {};
     db.stats.logs = [];
+    db.stats.deviceLedger = createEmptyDeviceLedger();
+    db.stats.resetEpoch = (db.stats.resetEpoch ?? 1) + 1;
     for (const storedName of removedZips) {
       cleanupUnreferencedZip(storedName);
     }
@@ -1351,18 +1428,28 @@ async function startServer() {
       return;
     }
 
+    const ledger = ensureDeviceLedger(db.stats.deviceLedger);
+    db.stats.deviceLedger = ledger;
+
     if (field === 'visits') {
       db.stats.visits = 0;
+      ledger.visitedDevices = [];
+      db.stats.resetEpoch = (db.stats.resetEpoch ?? 1) + 1;
     } else if (field === 'visits_minus_one') {
       db.stats.visits = Math.max(0, db.stats.visits - 1);
     } else if (field === 'global_downloads') {
       db.stats.global_downloads = 0;
+      ledger.downloadedByDevice = {};
+      db.stats.resetEpoch = (db.stats.resetEpoch ?? 1) + 1;
       for (const k of Object.keys(db.stats.mods)) {
         db.stats.mods[k].downloads = 0;
       }
     } else if (field === 'global_loves_ratings') {
       db.stats.global_loves = 0;
       db.stats.global_ratings = 0;
+      ledger.lovedByDevice = {};
+      ledger.ratedByDevice = {};
+      db.stats.resetEpoch = (db.stats.resetEpoch ?? 1) + 1;
       for (const k of Object.keys(db.stats.mods)) {
         db.stats.mods[k].loves = 0;
         db.stats.mods[k].ratings = 0;
@@ -1373,6 +1460,7 @@ async function startServer() {
         .filter((n): n is string => Boolean(n));
       db.mods = [];
       db.stats.mods = {};
+      db.stats.resetEpoch = (db.stats.resetEpoch ?? 1) + 1;
       for (const storedName of removedZips) {
         cleanupUnreferencedZip(storedName);
       }
@@ -1400,9 +1488,11 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`LMOD-FREE server running at http://0.0.0.0:${PORT} [db=${dbBackend}]`);
   });
+  // Allow large 1 GB .zip uploads without premature HTTP socket timeout
+  server.requestTimeout = 0;
 }
 
 startServer();
