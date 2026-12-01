@@ -6,6 +6,7 @@ import type {
   UserDevice,
   ZipPackageMeta,
 } from '../types/mod';
+import { computeFastFileSha256, planZipUploadChunks } from '../utils/modUtils';
 
 export type AuthRole = 'admin' | 'owner';
 
@@ -318,42 +319,339 @@ export async function downloadRenderBundleZip(token: string): Promise<{ ok: bool
   return { ok: true };
 }
 
-export function uploadZipWithProgress(
+export interface ZipUploadProgress {
+  percent: number;
+  loadedBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  etaSec: number;
+  stage: 'hashing' | 'uploading' | 'finalizing';
+}
+
+export interface ZipUploadResult {
+  ok: boolean;
+  zipFile?: ZipPackageMeta;
+  error?: string;
+  aborted?: boolean;
+}
+
+function sendRawChunkXhr(
+  url: string,
   token: string,
-  file: File,
-  onProgress: (percent: number) => void
-): Promise<{ ok: boolean; zipFile?: ZipPackageMeta; error?: string }> {
-  return new Promise((resolve) => {
+  body: Blob,
+  headers: Record<string, string>,
+  onLoaded: (loaded: number) => void,
+  registerXhr: (xhr: XMLHttpRequest) => () => void,
+  signal?: AbortSignal
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('ABORTED'));
+      return;
+    }
+
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/upload-zip', true);
+    const unregister = registerXhr(xhr);
+    xhr.open('POST', url, true);
     xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    for (const [k, v] of Object.entries(headers)) {
+      if (v) xhr.setRequestHeader(k, v);
+    }
 
     xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable && event.total > 0) {
-        const pct = Math.min(100, Math.round((event.loaded / event.total) * 100));
-        onProgress(pct);
+      if (event.lengthComputable) {
+        onLoaded(Math.min(body.size, event.loaded));
       }
     };
 
     xhr.onload = () => {
-      try {
-        const data = JSON.parse(xhr.responseText);
-        if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
-          resolve({ ok: true, zipFile: data.zipFile });
-        } else {
-          resolve({ ok: false, error: data.error || 'Upload failed' });
-        }
-      } catch {
-        resolve({ ok: false, error: 'Unexpected server response during .zip upload' });
+      unregister();
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onLoaded(body.size);
       }
+      resolve({ status: xhr.status, text: xhr.responseText });
     };
 
     xhr.onerror = () => {
-      resolve({ ok: false, error: 'Network error while uploading .zip file' });
+      unregister();
+      reject(new Error('NETWORK_ERROR'));
     };
 
-    const formData = new FormData();
-    formData.append('zipFile', file);
-    xhr.send(formData);
+    xhr.onabort = () => {
+      unregister();
+      reject(new Error('ABORTED'));
+    };
+
+    xhr.send(body);
   });
+}
+
+export async function uploadZipWithProgress(
+  token: string,
+  file: File,
+  onProgress: (progress: ZipUploadProgress) => void,
+  options?: { signal?: AbortSignal }
+): Promise<ZipUploadResult> {
+  const signal = options?.signal;
+  const totalBytes = file.size;
+
+  const emitProgress = (
+    loadedBytes: number,
+    speedBps: number,
+    stage: ZipUploadProgress['stage']
+  ) => {
+    const clamped = Math.min(totalBytes, Math.max(0, loadedBytes));
+    const percent =
+      stage === 'finalizing'
+        ? 99
+        : totalBytes > 0
+        ? Math.min(99, Math.round((clamped / totalBytes) * 100))
+        : 0;
+    const remaining = Math.max(0, totalBytes - clamped);
+    const etaSec = speedBps > 0 ? remaining / speedBps : 0;
+    onProgress({
+      percent,
+      loadedBytes: clamped,
+      totalBytes,
+      speedBps,
+      etaSec,
+      stage,
+    });
+  };
+
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, error: 'Upload cancelled.' };
+  }
+
+  emitProgress(0, 0, 'hashing');
+  const sha256 = await computeFastFileSha256(file);
+  if (signal?.aborted) {
+    return { ok: false, aborted: true, error: 'Upload cancelled.' };
+  }
+
+  const plan = planZipUploadChunks(totalBytes);
+  const activeXhrs = new Set<XMLHttpRequest>();
+  const registerXhr = (xhr: XMLHttpRequest) => {
+    activeXhrs.add(xhr);
+    return () => activeXhrs.delete(xhr);
+  };
+
+  let uploadId = '';
+  const abortAll = () => {
+    for (const xhr of activeXhrs) {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore abort errors
+      }
+    }
+    activeXhrs.clear();
+    if (uploadId) {
+      void fetch(`/api/upload-zip/abort/${encodeURIComponent(uploadId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+        keepalive: true,
+      }).catch(() => {});
+    }
+  };
+
+  const onAbortEvent = () => abortAll();
+  signal?.addEventListener('abort', onAbortEvent, { once: true });
+
+  const startTime = performance.now();
+  let lastTickTime = startTime;
+  let lastTickBytes = 0;
+  let smoothedBps = 0;
+
+  const updateThroughput = (loaded: number, stage: ZipUploadProgress['stage']) => {
+    const now = performance.now();
+    const dt = (now - lastTickTime) / 1000;
+    if (dt >= 0.08) {
+      const instBps = Math.max(0, (loaded - lastTickBytes) / dt);
+      smoothedBps = smoothedBps > 0 ? smoothedBps * 0.65 + instBps * 0.35 : instBps;
+      lastTickTime = now;
+      lastTickBytes = loaded;
+    } else if (smoothedBps === 0 && now - startTime > 30) {
+      smoothedBps = (loaded / Math.max(0.03, (now - startTime) / 1000));
+    }
+    emitProgress(loaded, smoothedBps, stage);
+  };
+
+  try {
+    // Fast path (<= 8 MB): single raw binary stream without FormData overhead
+    if (plan.mode === 'raw') {
+      emitProgress(0, 0, 'uploading');
+      const res = await sendRawChunkXhr(
+        '/api/upload-zip/raw',
+        token,
+        file,
+        {
+          'X-File-Name': encodeURIComponent(file.name),
+          ...(sha256 ? { 'X-File-Sha256': sha256 } : {}),
+        },
+        (loaded) => updateThroughput(loaded, 'uploading'),
+        registerXhr,
+        signal
+      );
+
+      let parsed: { ok?: boolean; zipFile?: ZipPackageMeta; error?: string } = {};
+      try {
+        parsed = JSON.parse(res.text);
+      } catch {
+        return { ok: false, error: 'Unexpected server response during .zip upload' };
+      }
+
+      if (res.status >= 200 && res.status < 300 && parsed.ok && parsed.zipFile) {
+        onProgress({
+          percent: 100,
+          loadedBytes: totalBytes,
+          totalBytes,
+          speedBps: smoothedBps,
+          etaSec: 0,
+          stage: 'finalizing',
+        });
+        return { ok: true, zipFile: parsed.zipFile };
+      }
+      return { ok: false, error: parsed.error || 'Upload failed' };
+    }
+
+    // Large file path (> 8 MB up to 1 GB): 4x parallel raw binary chunks
+    const initRes = await fetch('/api/upload-zip/init', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        filename: file.name,
+        sizeBytes: totalBytes,
+        chunkSize: plan.chunkSize,
+        sha256,
+      }),
+      signal,
+    });
+    const initData = (await initRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      uploadId?: string;
+      error?: string;
+    };
+    if (!initRes.ok || !initData.ok || !initData.uploadId) {
+      return { ok: false, error: initData.error || 'Failed to initialize .zip upload' };
+    }
+
+    uploadId = initData.uploadId;
+    const chunkLoaded = new Float64Array(plan.totalChunks);
+    const reportAllChunks = () => {
+      let sum = 0;
+      for (let i = 0; i < chunkLoaded.length; i++) sum += chunkLoaded[i];
+      updateThroughput(sum, 'uploading');
+    };
+
+    let nextJobIdx = 0;
+    const CONCURRENCY = Math.min(4, plan.totalChunks);
+
+    const runWorker = async () => {
+      while (true) {
+        if (signal?.aborted) throw new Error('ABORTED');
+        const idx = nextJobIdx++;
+        if (idx >= plan.chunks.length) break;
+
+        const chunk = plan.chunks[idx];
+        const blob = file.slice(chunk.start, chunk.end);
+        let uploaded = false;
+        let lastError = 'Chunk upload failed';
+
+        for (let attempt = 0; attempt < 3 && !uploaded; attempt++) {
+          if (signal?.aborted) throw new Error('ABORTED');
+          try {
+            const res = await sendRawChunkXhr(
+              `/api/upload-zip/chunk/${encodeURIComponent(uploadId)}/${chunk.index}`,
+              token,
+              blob,
+              {},
+              (loaded) => {
+                chunkLoaded[chunk.index] = loaded;
+                reportAllChunks();
+              },
+              registerXhr,
+              signal
+            );
+
+            if (res.status >= 200 && res.status < 300) {
+              chunkLoaded[chunk.index] = chunk.end - chunk.start;
+              reportAllChunks();
+              uploaded = true;
+            } else {
+              const errJson = JSON.parse(res.text || '{}') as { error?: string };
+              lastError = errJson.error || `Server rejected chunk ${chunk.index}`;
+              if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+                throw new Error(lastError);
+              }
+            }
+          } catch (err) {
+            if (err instanceof Error && err.message === 'ABORTED') throw err;
+            if (err instanceof Error && err.message !== 'NETWORK_ERROR') {
+              lastError = err.message;
+              if (attempt === 2) throw err;
+            }
+            await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+          }
+        }
+
+        if (!uploaded) {
+          throw new Error(lastError);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: CONCURRENCY }, () => runWorker()));
+
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, error: 'Upload cancelled.' };
+    }
+
+    emitProgress(totalBytes, smoothedBps, 'finalizing');
+
+    const completeRes = await fetch(`/api/upload-zip/complete/${encodeURIComponent(uploadId)}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ sha256 }),
+      signal,
+    });
+    const completeData = (await completeRes.json().catch(() => ({}))) as {
+      ok?: boolean;
+      zipFile?: ZipPackageMeta;
+      error?: string;
+    };
+
+    if (!completeRes.ok || !completeData.ok || !completeData.zipFile) {
+      return { ok: false, error: completeData.error || 'Failed to finalize .zip upload' };
+    }
+
+    onProgress({
+      percent: 100,
+      loadedBytes: totalBytes,
+      totalBytes,
+      speedBps: smoothedBps,
+      etaSec: 0,
+      stage: 'finalizing',
+    });
+
+    return { ok: true, zipFile: completeData.zipFile };
+  } catch (err) {
+    if (signal?.aborted || (err instanceof Error && err.message === 'ABORTED')) {
+      return { ok: false, aborted: true, error: 'Upload cancelled.' };
+    }
+    if (uploadId) abortAll();
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Network error while uploading .zip file',
+    };
+  } finally {
+    signal?.removeEventListener('abort', onAbortEvent);
+  }
 }
