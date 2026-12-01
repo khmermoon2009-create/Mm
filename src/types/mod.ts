@@ -6,6 +6,7 @@ export interface ZipPackageMeta {
   entryCount: number;
   entriesPreview: string[];
   uploadedAt: number;
+  sha256?: string;
 }
 
 export type ModBadge = 'NEW' | 'TRENDING' | 'FEATURED' | 'POPULAR';
