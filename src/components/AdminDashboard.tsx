@@ -43,6 +43,7 @@ import {
 } from '../services/api';
 import { getFlagEmoji, validateModInput } from '../utils/modUtils';
 import { AnimatedNumber } from './AnimatedNumber';
+import { RealOnlineTerminal } from './RealOnlineTerminal';
 import { ZipUploader } from './ZipUploader';
 
 interface AdminDashboardProps {
@@ -435,6 +436,15 @@ export function AdminDashboard({
               </div>
             </div>
           ))}
+        </div>
+
+        {/* Real Online Terminal */}
+        <div className="mb-6">
+          <RealOnlineTerminal
+            mode="embedded"
+            onOpenOwner={onOpenOwner}
+            titleLabel="ADMIN // REAL ONLINE TERMINAL"
+          />
         </div>
 
         {/* Live Activity */}

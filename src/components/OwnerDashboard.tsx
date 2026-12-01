@@ -50,6 +50,7 @@ import {
   toggleBlockUserApi,
 } from '../services/api';
 import { getFlagEmoji, isSafeHttpUrl, validateModInput } from '../utils/modUtils';
+import { RealOnlineTerminal } from './RealOnlineTerminal';
 import { ZipUploader } from './ZipUploader';
 
 interface OwnerDashboardProps {
@@ -618,7 +619,7 @@ export function OwnerDashboard({
               className="flex min-h-9 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--card-bg)] px-3 py-1.5 text-xs font-semibold text-[var(--text-main)] transition hover:border-[var(--primary)] cursor-pointer whitespace-nowrap shrink-0"
             >
               <Shield className="h-3.5 w-3.5 text-red-400" />
-              <span>Admin Panel</span>
+              <span>Open Admin Panel</span>
             </button>
 
             <button
@@ -640,6 +641,15 @@ export function OwnerDashboard({
             </button>
           </div>
         </header>
+
+        {/* REAL ONLINE TERMINAL */}
+        <div className="mb-5">
+          <RealOnlineTerminal
+            mode="embedded"
+            onOpenAdmin={onOpenAdmin}
+            titleLabel="OWNER // REAL ONLINE TERMINAL"
+          />
+        </div>
 
         {/* SECTION 1: SITE CONTROLS */}
         <section className="mb-5 rounded-xl border border-[var(--border-strong)] bg-[var(--card-bg)] p-5">

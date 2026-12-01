@@ -2,15 +2,13 @@ import { useRef, useState } from 'react';
 import { AlertCircle, CheckCircle2, FileArchive, Trash2, UploadCloud } from 'lucide-react';
 import type { ZipPackageMeta } from '../types/mod';
 import { uploadZipWithProgress } from '../services/api';
-import { isZipMagicBytes } from '../utils/modUtils';
+import { MAX_ZIP_UPLOAD_BYTES, isZipMagicBytes } from '../utils/modUtils';
 
 interface ZipUploaderProps {
   token: string;
   value: ZipPackageMeta | null;
   onChange: (zipFile: ZipPackageMeta | null) => void;
 }
-
-const MAX_ZIP_BYTES = 100 * 1024 * 1024;
 
 export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -27,8 +25,8 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
       return;
     }
 
-    if (file.size > MAX_ZIP_BYTES) {
-      setError('Archive exceeds the 100 MB maximum file size.');
+    if (file.size > MAX_ZIP_UPLOAD_BYTES) {
+      setError('Archive exceeds the 1 GB maximum file size.');
       return;
     }
 
@@ -157,7 +155,7 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
             {uploading ? `Uploading .zip package (${progress}%)...` : 'Drop a .zip file here'}
           </p>
           <p className="mt-1 text-xs text-[var(--text-muted)]">
-            Supports verified .zip archives up to 100 MB
+            Supports verified .zip archives up to 1 GB
           </p>
 
           {uploading ? (
