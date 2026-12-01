@@ -1,4 +1,76 @@
-import type { ModItem } from '../types/mod';
+import type { DeviceActionLedger, ModItem } from '../types/mod';
+
+export const MAX_ZIP_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1 GB
+
+export function createEmptyDeviceLedger(): DeviceActionLedger {
+  return {
+    visitedDevices: [],
+    downloadedByDevice: {},
+    lovedByDevice: {},
+    ratedByDevice: {},
+  };
+}
+
+export function ensureDeviceLedger(ledger?: Partial<DeviceActionLedger> | null): DeviceActionLedger {
+  return {
+    visitedDevices: Array.isArray(ledger?.visitedDevices) ? ledger.visitedDevices : [],
+    downloadedByDevice:
+      ledger?.downloadedByDevice && typeof ledger.downloadedByDevice === 'object'
+        ? ledger.downloadedByDevice
+        : {},
+    lovedByDevice:
+      ledger?.lovedByDevice && typeof ledger.lovedByDevice === 'object' ? ledger.lovedByDevice : {},
+    ratedByDevice:
+      ledger?.ratedByDevice && typeof ledger.ratedByDevice === 'object' ? ledger.ratedByDevice : {},
+  };
+}
+
+/**
+ * Ensures 1 device increments Total Visits at most once per reset cycle.
+ */
+export function recordUniqueDeviceVisit(
+  ledger: DeviceActionLedger,
+  deviceKey: string
+): boolean {
+  const cleanKey = deviceKey.trim();
+  if (!cleanKey) return false;
+  if (ledger.visitedDevices.includes(cleanKey)) {
+    return false;
+  }
+  ledger.visitedDevices.push(cleanKey);
+  if (ledger.visitedDevices.length > 50_000) {
+    ledger.visitedDevices = ledger.visitedDevices.slice(-50_000);
+  }
+  return true;
+}
+
+/**
+ * Ensures 1 device increments Download, Love, or Rating at most once per modId per reset cycle.
+ */
+export function recordUniqueDeviceModAction(
+  ledger: DeviceActionLedger,
+  actionType: 'download' | 'love' | 'rating',
+  deviceKey: string,
+  modId: string
+): boolean {
+  const cleanKey = deviceKey.trim();
+  const cleanMod = String(modId).trim();
+  if (!cleanKey || !cleanMod) return false;
+
+  const map =
+    actionType === 'download'
+      ? ledger.downloadedByDevice
+      : actionType === 'love'
+      ? ledger.lovedByDevice
+      : ledger.ratedByDevice;
+
+  const list = Array.isArray(map[cleanKey]) ? map[cleanKey] : [];
+  if (list.includes(cleanMod)) {
+    return false;
+  }
+  map[cleanKey] = [...list, cleanMod];
+  return true;
+}
 
 export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -35,59 +107,60 @@ export interface ZipInspectionResult {
   entriesPreview: string[];
 }
 
-/**
- * Reads ZIP Central Directory headers safely without inflating compressed data
- * (immune to zip bombs) to count archive entries and preview filenames.
- */
-export function inspectZipCentralDirectory(bytes: Uint8Array, maxPreview = 8): ZipInspectionResult {
-  if (!isZipMagicBytes(bytes)) {
-    return { valid: false, entryCount: 0, entriesPreview: [] };
-  }
+export interface ZipEocdLocation {
+  eocdOffsetInBuffer: number;
+  totalEntries: number;
+  cdSize: number;
+  cdOffset: number;
+}
 
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  // Search backwards from end for End of Central Directory signature 0x06054b50
+export function findZipEocd(tailBytes: Uint8Array): ZipEocdLocation | null {
   const minEocdSize = 22;
+  if (!tailBytes || tailBytes.length < minEocdSize) return null;
   const maxCommentLen = 65535;
-  const searchStart = Math.max(0, bytes.length - minEocdSize - maxCommentLen);
+  const searchStart = Math.max(0, tailBytes.length - minEocdSize - maxCommentLen);
 
   let eocdOffset = -1;
-  for (let i = bytes.length - minEocdSize; i >= searchStart; i--) {
+  for (let i = tailBytes.length - minEocdSize; i >= searchStart; i--) {
     if (
-      bytes[i] === 0x50 &&
-      bytes[i + 1] === 0x4b &&
-      bytes[i + 2] === 0x05 &&
-      bytes[i + 3] === 0x06
+      tailBytes[i] === 0x50 &&
+      tailBytes[i + 1] === 0x4b &&
+      tailBytes[i + 2] === 0x05 &&
+      tailBytes[i + 3] === 0x06
     ) {
       eocdOffset = i;
       break;
     }
   }
 
-  if (eocdOffset === -1) {
-    // Valid PK magic bytes but no EOCD found (truncated or unusual)
-    return { valid: false, entryCount: 0, entriesPreview: [] };
-  }
+  if (eocdOffset === -1) return null;
 
-  const totalEntries = view.getUint16(eocdOffset + 10, true);
-  const cdSize = view.getUint32(eocdOffset + 12, true);
-  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  const view = new DataView(tailBytes.buffer, tailBytes.byteOffset, tailBytes.byteLength);
+  return {
+    eocdOffsetInBuffer: eocdOffset,
+    totalEntries: view.getUint16(eocdOffset + 10, true),
+    cdSize: view.getUint32(eocdOffset + 12, true),
+    cdOffset: view.getUint32(eocdOffset + 16, true),
+  };
+}
 
-  if (cdOffset + cdSize > bytes.length) {
-    return { valid: false, entryCount: 0, entriesPreview: [] };
-  }
-
+export function parseCentralDirectoryEntries(
+  cdBytes: Uint8Array,
+  totalEntries: number,
+  maxPreview = 8
+): string[] {
   const entriesPreview: string[] = [];
   const decoder = new TextDecoder('utf-8', { fatal: false });
-  let cursor = cdOffset;
+  const view = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
+  let cursor = 0;
   let parsedCount = 0;
 
-  while (cursor + 46 <= cdOffset + cdSize && parsedCount < totalEntries && parsedCount < 2000) {
-    // Central file header signature 0x02014b50
+  while (cursor + 46 <= cdBytes.length && parsedCount < totalEntries && parsedCount < 2000) {
     if (
-      bytes[cursor] !== 0x50 ||
-      bytes[cursor + 1] !== 0x4b ||
-      bytes[cursor + 2] !== 0x01 ||
-      bytes[cursor + 3] !== 0x02
+      cdBytes[cursor] !== 0x50 ||
+      cdBytes[cursor + 1] !== 0x4b ||
+      cdBytes[cursor + 2] !== 0x01 ||
+      cdBytes[cursor + 3] !== 0x02
     ) {
       break;
     }
@@ -98,10 +171,10 @@ export function inspectZipCentralDirectory(bytes: Uint8Array, maxPreview = 8): Z
 
     const nameStart = cursor + 46;
     const nameEnd = nameStart + nameLen;
-    if (nameEnd > bytes.length) break;
+    if (nameEnd > cdBytes.length) break;
 
     if (entriesPreview.length < maxPreview) {
-      const entryName = decoder.decode(bytes.subarray(nameStart, nameEnd));
+      const entryName = decoder.decode(cdBytes.subarray(nameStart, nameEnd));
       if (entryName && !entryName.endsWith('/')) {
         entriesPreview.push(entryName);
       }
@@ -111,9 +184,33 @@ export function inspectZipCentralDirectory(bytes: Uint8Array, maxPreview = 8): Z
     cursor = nameEnd + extraLen + commentLen;
   }
 
+  return entriesPreview;
+}
+
+/**
+ * Reads ZIP Central Directory headers safely without inflating compressed data
+ * (immune to zip bombs) to count archive entries and preview filenames.
+ */
+export function inspectZipCentralDirectory(bytes: Uint8Array, maxPreview = 8): ZipInspectionResult {
+  if (!isZipMagicBytes(bytes)) {
+    return { valid: false, entryCount: 0, entriesPreview: [] };
+  }
+
+  const eocd = findZipEocd(bytes);
+  if (!eocd) {
+    return { valid: false, entryCount: 0, entriesPreview: [] };
+  }
+
+  if (eocd.cdOffset + eocd.cdSize > bytes.length) {
+    return { valid: false, entryCount: 0, entriesPreview: [] };
+  }
+
+  const cdSlice = bytes.subarray(eocd.cdOffset, eocd.cdOffset + eocd.cdSize);
+  const entriesPreview = parseCentralDirectoryEntries(cdSlice, eocd.totalEntries, maxPreview);
+
   return {
     valid: true,
-    entryCount: totalEntries,
+    entryCount: eocd.totalEntries,
     entriesPreview,
   };
 }
@@ -301,4 +398,3 @@ export function buildZipArchive(entries: ZipBuildEntry[]): Uint8Array {
   }
   return result;
 }
-

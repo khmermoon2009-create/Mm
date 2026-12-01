@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MAX_ZIP_UPLOAD_BYTES,
+  createEmptyDeviceLedger,
+  recordUniqueDeviceVisit,
+  recordUniqueDeviceModAction,
   formatFileSize,
   isZipMagicBytes,
   inspectZipCentralDirectory,
@@ -204,4 +208,29 @@ test('buildZipArchive produces valid ZIP with CRC32 and passes inspectZipCentral
   assert.equal(info.entryCount, 2);
   assert.deepEqual(info.entriesPreview, ['package.json', 'src/App.tsx']);
 });
+
+test('MAX_ZIP_UPLOAD_BYTES equals 1 GB (1024 * 1024 * 1024)', () => {
+  assert.equal(MAX_ZIP_UPLOAD_BYTES, 1024 * 1024 * 1024);
+  assert.equal(formatFileSize(MAX_ZIP_UPLOAD_BYTES), '1 GB');
+});
+
+test('1-per-device deduplication counts visit, download, love, and rating only once per device', () => {
+  const ledger = createEmptyDeviceLedger();
+
+  assert.equal(recordUniqueDeviceVisit(ledger, 'dev-1'), true);
+  assert.equal(recordUniqueDeviceVisit(ledger, 'dev-1'), false);
+  assert.equal(recordUniqueDeviceVisit(ledger, 'dev-2'), true);
+
+  assert.equal(recordUniqueDeviceModAction(ledger, 'download', 'dev-1', '101'), true);
+  assert.equal(recordUniqueDeviceModAction(ledger, 'download', 'dev-1', '101'), false);
+  assert.equal(recordUniqueDeviceModAction(ledger, 'download', 'dev-1', '102'), true);
+  assert.equal(recordUniqueDeviceModAction(ledger, 'download', 'dev-2', '101'), true);
+
+  assert.equal(recordUniqueDeviceModAction(ledger, 'love', 'dev-1', '101'), true);
+  assert.equal(recordUniqueDeviceModAction(ledger, 'love', 'dev-1', '101'), false);
+
+  assert.equal(recordUniqueDeviceModAction(ledger, 'rating', 'dev-1', '101'), true);
+  assert.equal(recordUniqueDeviceModAction(ledger, 'rating', 'dev-1', '101'), false);
+});
+
 
