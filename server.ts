@@ -445,6 +445,66 @@ function requireOwner(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
+const pendingGridFsUploads = new Map<string, Promise<void>>();
+
+function syncZipToGridFsBackground(storedBasename: string, storedPath: string) {
+  if (!mongoGridFs || dbBackend !== 'mongodb') return;
+  const task = new Promise<void>((resolve) => {
+    try {
+      const uploadStream = mongoGridFs!.openUploadStream(storedBasename, {
+        metadata: { contentType: 'application/zip' },
+      });
+      uploadStream.on('finish', () => resolve());
+      uploadStream.on('error', (err) => {
+        console.warn(`Background GridFS sync error for ${storedBasename}:`, err);
+        resolve();
+      });
+      fs.createReadStream(storedPath)
+        .on('error', () => resolve())
+        .pipe(uploadStream);
+    } catch {
+      resolve();
+    }
+  }).finally(() => {
+    pendingGridFsUploads.delete(storedBasename);
+  });
+  pendingGridFsUploads.set(storedBasename, task);
+}
+
+interface ChunkUploadSession {
+  uploadId: string;
+  storedBasename: string;
+  partPath: string;
+  finalPath: string;
+  originalName: string;
+  sizeBytes: number;
+  chunkSize: number;
+  totalChunks: number;
+  receivedChunks: Set<number>;
+  sha256?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const chunkUploadSessions = new Map<string, ChunkUploadSession>();
+const CHUNK_SESSION_TTL_MS = 30 * 60 * 1000;
+
+function cleanupStaleChunkSessions() {
+  const cutoff = Date.now() - CHUNK_SESSION_TTL_MS;
+  for (const [id, session] of chunkUploadSessions.entries()) {
+    if (session.updatedAt < cutoff) {
+      chunkUploadSessions.delete(id);
+      if (fs.existsSync(session.partPath)) {
+        try {
+          fs.unlinkSync(session.partPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+  }
+}
+
 const uploadStorage = multer.diskStorage({
   destination: (_req, _file, cb) => {
     cb(null, UPLOADS_DIR);
@@ -860,10 +920,314 @@ async function startServer() {
   });
 
   // ==========================================
-  // .zip Upload & Streaming Download
+  // .zip Upload (Fast Raw, Parallel Chunked & Multipart) & Streaming Download
   // ==========================================
+  function finalizeZipFileOnDisk(
+    storedBasename: string,
+    storedPath: string,
+    safeOriginalName: string,
+    sizeBytes: number,
+    sha256?: string
+  ): { ok: true; zipFile: ZipPackageMeta } | { ok: false; status: number; error: string } {
+    const inspection = inspectZipFileOnDisk(storedPath, sizeBytes);
+    if (!inspection.validMagic) {
+      if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
+      return {
+        ok: false,
+        status: 400,
+        error: 'Invalid file signature. File must be a genuine .zip archive.',
+      };
+    }
+
+    if (!inspection.validArchive) {
+      if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
+      return { ok: false, status: 400, error: 'Corrupted or incomplete .zip archive.' };
+    }
+
+    // Stream to MongoDB GridFS in background so upload finishes immediately at wire speed
+    syncZipToGridFsBackground(storedBasename, storedPath);
+
+    const cleanSha =
+      typeof sha256 === 'string' && /^[a-f0-9]{64}$/i.test(sha256.trim())
+        ? sha256.trim().toLowerCase()
+        : undefined;
+
+    const meta: ZipPackageMeta = {
+      storedName: storedBasename,
+      originalName: safeOriginalName,
+      sizeBytes,
+      sizeFormatted: formatFileSize(sizeBytes),
+      entryCount: inspection.entryCount,
+      entriesPreview: inspection.entriesPreview,
+      uploadedAt: Date.now(),
+      ...(cleanSha ? { sha256: cleanSha } : {}),
+    };
+
+    pushLog('upload', `Uploaded .zip package: ${safeOriginalName} (${meta.sizeFormatted})`);
+    saveDb();
+    return { ok: true, zipFile: meta };
+  }
+
+  // Fast 1-shot raw binary upload (<= 16 MB) — zero multipart boundary overhead
+  app.post(
+    '/api/upload-zip/raw',
+    requireAdmin,
+    express.raw({ type: 'application/octet-stream', limit: '16mb' }),
+    async (req, res) => {
+      if (!Buffer.isBuffer(req.body)) {
+        res.status(400).json({ error: 'Raw binary .zip body is required.' });
+        return;
+      }
+
+      const rawHeaderName =
+        typeof req.headers['x-file-name'] === 'string' ? req.headers['x-file-name'] : 'package.zip';
+      let decodedName = 'package.zip';
+      try {
+        decodedName = decodeURIComponent(rawHeaderName);
+      } catch {
+        decodedName = rawHeaderName;
+      }
+
+      if (!decodedName.toLowerCase().endsWith('.zip')) {
+        res.status(400).json({ error: 'Only .zip files are allowed.' });
+        return;
+      }
+
+      const sizeBytes = req.body.length;
+      if (sizeBytes < 22 || sizeBytes > 16 * 1024 * 1024) {
+        res.status(400).json({ error: 'Invalid .zip size for fast single-shot upload.' });
+        return;
+      }
+
+      if (!isZipMagicBytes(req.body.subarray(0, 4))) {
+        res
+          .status(400)
+          .json({ error: 'Invalid file signature. File must be a genuine .zip archive.' });
+        return;
+      }
+
+      const safeOriginalName = sanitizeZipFilename(decodedName);
+      const storedBasename = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeOriginalName}`;
+      const storedPath = path.resolve(UPLOADS_DIR, storedBasename);
+      if (!storedPath.startsWith(UPLOADS_DIR + path.sep)) {
+        res.status(400).json({ error: 'Invalid upload path.' });
+        return;
+      }
+
+      try {
+        await fs.promises.writeFile(storedPath, req.body);
+        const shaHeader =
+          typeof req.headers['x-file-sha256'] === 'string' ? req.headers['x-file-sha256'] : undefined;
+        const result = finalizeZipFileOnDisk(
+          storedBasename,
+          storedPath,
+          safeOriginalName,
+          sizeBytes,
+          shaHeader
+        );
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json({ ok: true, zipFile: result.zipFile });
+      } catch {
+        if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
+        res.status(500).json({ error: 'Failed to save uploaded .zip archive.' });
+      }
+    }
+  );
+
+  // Parallel chunked upload: Step 1 — Initialize upload session
+  app.post('/api/upload-zip/init', requireAdmin, async (req, res) => {
+    cleanupStaleChunkSessions();
+    const rawName = typeof req.body?.filename === 'string' ? req.body.filename : '';
+    const sizeBytes = Number(req.body?.sizeBytes);
+    const requestedChunk = Number(req.body?.chunkSize);
+    const sha256 = typeof req.body?.sha256 === 'string' ? req.body.sha256 : undefined;
+
+    if (!rawName || !rawName.toLowerCase().endsWith('.zip')) {
+      res.status(400).json({ error: 'Only .zip files are allowed.' });
+      return;
+    }
+    if (!Number.isFinite(sizeBytes) || sizeBytes < 22 || sizeBytes > MAX_ZIP_UPLOAD_BYTES) {
+      res.status(400).json({ error: 'Archive size must be between 22 B and 1 GB.' });
+      return;
+    }
+
+    const chunkSize = Number.isFinite(requestedChunk)
+      ? Math.max(512 * 1024, Math.min(Math.floor(requestedChunk), 8 * 1024 * 1024))
+      : 4 * 1024 * 1024;
+    const totalChunks = Math.ceil(sizeBytes / chunkSize);
+
+    const safeOriginalName = sanitizeZipFilename(rawName);
+    const uploadId = crypto.randomUUID();
+    const storedBasename = `${Date.now()}-${uploadId.slice(0, 8)}-${safeOriginalName}`;
+    const partPath = path.resolve(UPLOADS_DIR, `${uploadId}.part`);
+    const finalPath = path.resolve(UPLOADS_DIR, storedBasename);
+
+    if (
+      !partPath.startsWith(UPLOADS_DIR + path.sep) ||
+      !finalPath.startsWith(UPLOADS_DIR + path.sep)
+    ) {
+      res.status(400).json({ error: 'Invalid upload path.' });
+      return;
+    }
+
+    try {
+      const fh = await fs.promises.open(partPath, 'w');
+      await fh.close();
+
+      chunkUploadSessions.set(uploadId, {
+        uploadId,
+        storedBasename,
+        partPath,
+        finalPath,
+        originalName: safeOriginalName,
+        sizeBytes,
+        chunkSize,
+        totalChunks,
+        receivedChunks: new Set<number>(),
+        sha256,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      res.json({ ok: true, uploadId, chunkSize, totalChunks });
+    } catch {
+      res.status(500).json({ error: 'Failed to initialize .zip upload session.' });
+    }
+  });
+
+  // Parallel chunked upload: Step 2 — Write raw binary chunk at exact byte offset
+  app.post(
+    '/api/upload-zip/chunk/:uploadId/:index',
+    requireAdmin,
+    express.raw({ type: 'application/octet-stream', limit: '10mb' }),
+    async (req, res) => {
+      const uploadId = String(req.params.uploadId || '');
+      const index = Number(req.params.index);
+      const session = chunkUploadSessions.get(uploadId);
+
+      if (!session) {
+        res.status(404).json({ error: 'Upload session not found or expired.' });
+        return;
+      }
+      if (!Number.isInteger(index) || index < 0 || index >= session.totalChunks) {
+        res.status(400).json({ error: 'Invalid chunk index.' });
+        return;
+      }
+      if (!Buffer.isBuffer(req.body)) {
+        res.status(400).json({ error: 'Binary chunk payload required.' });
+        return;
+      }
+
+      const expectedOffset = index * session.chunkSize;
+      const expectedLen = Math.min(session.chunkSize, session.sizeBytes - expectedOffset);
+      if (req.body.length !== expectedLen) {
+        res.status(400).json({
+          error: `Chunk ${index} size mismatch (expected ${expectedLen}, got ${req.body.length}).`,
+        });
+        return;
+      }
+
+      if (index === 0 && !isZipMagicBytes(req.body.subarray(0, 4))) {
+        chunkUploadSessions.delete(uploadId);
+        if (fs.existsSync(session.partPath)) fs.unlinkSync(session.partPath);
+        res
+          .status(400)
+          .json({ error: 'Invalid file signature. File must be a genuine .zip archive.' });
+        return;
+      }
+
+      try {
+        const fh = await fs.promises.open(session.partPath, 'r+');
+        try {
+          await fh.write(req.body, 0, req.body.length, expectedOffset);
+        } finally {
+          await fh.close();
+        }
+        session.receivedChunks.add(index);
+        session.updatedAt = Date.now();
+        res.json({
+          ok: true,
+          index,
+          received: session.receivedChunks.size,
+          totalChunks: session.totalChunks,
+        });
+      } catch {
+        res.status(500).json({ error: `Failed to write chunk ${index}.` });
+      }
+    }
+  );
+
+  // Parallel chunked upload: Step 3 — Verify & finalize immediately
+  app.post('/api/upload-zip/complete/:uploadId', requireAdmin, async (req, res) => {
+    const uploadId = String(req.params.uploadId || '');
+    const session = chunkUploadSessions.get(uploadId);
+    if (!session) {
+      res.status(404).json({ error: 'Upload session not found or expired.' });
+      return;
+    }
+
+    if (session.receivedChunks.size !== session.totalChunks) {
+      res.status(400).json({
+        error: `Upload incomplete (${session.receivedChunks.size}/${session.totalChunks} chunks received).`,
+      });
+      return;
+    }
+
+    chunkUploadSessions.delete(uploadId);
+
+    try {
+      const stat = await fs.promises.stat(session.partPath);
+      if (stat.size !== session.sizeBytes) {
+        await fs.promises.unlink(session.partPath).catch(() => {});
+        res.status(400).json({ error: 'Assembled .zip file size mismatch.' });
+        return;
+      }
+
+      await fs.promises.rename(session.partPath, session.finalPath);
+
+      const shaFromBody =
+        typeof req.body?.sha256 === 'string' ? req.body.sha256 : session.sha256;
+      const result = finalizeZipFileOnDisk(
+        session.storedBasename,
+        session.finalPath,
+        session.originalName,
+        session.sizeBytes,
+        shaFromBody
+      );
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, zipFile: result.zipFile });
+    } catch {
+      if (fs.existsSync(session.partPath)) fs.unlinkSync(session.partPath);
+      if (fs.existsSync(session.finalPath)) fs.unlinkSync(session.finalPath);
+      res.status(500).json({ error: 'Failed to finalize uploaded .zip archive.' });
+    }
+  });
+
+  app.delete('/api/upload-zip/abort/:uploadId', requireAdmin, (req, res) => {
+    const uploadId = String(req.params.uploadId || '');
+    const session = chunkUploadSessions.get(uploadId);
+    if (session) {
+      chunkUploadSessions.delete(uploadId);
+      if (fs.existsSync(session.partPath)) {
+        try {
+          fs.unlinkSync(session.partPath);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  // Backward-compatible multipart .zip upload (also non-blocking GridFS sync)
   app.post('/api/upload-zip', requireAdmin, (req, res) => {
-    uploadZipMiddleware.single('zipFile')(req, res, async (err: unknown) => {
+    uploadZipMiddleware.single('zipFile')(req, res, (err: unknown) => {
       if (err) {
         const msg = err instanceof Error ? err.message : 'Failed to upload .zip file.';
         res.status(400).json({ error: msg });
@@ -884,48 +1248,18 @@ async function startServer() {
       }
 
       try {
-        const inspection = inspectZipFileOnDisk(storedPath, file.size);
-        if (!inspection.validMagic) {
-          fs.unlinkSync(storedPath);
-          res
-            .status(400)
-            .json({ error: 'Invalid file signature. File must be a genuine .zip archive.' });
-          return;
-        }
-
-        if (!inspection.validArchive) {
-          fs.unlinkSync(storedPath);
-          res.status(400).json({ error: 'Corrupted or incomplete .zip archive.' });
-          return;
-        }
-
-        // Stream directly into MongoDB GridFS (handles up to 1 GB without loading into RAM)
-        if (mongoGridFs && dbBackend === 'mongodb') {
-          await new Promise<void>((resolve, reject) => {
-            const uploadStream = mongoGridFs!.openUploadStream(storedBasename, {
-              metadata: { contentType: 'application/zip' },
-            });
-            uploadStream.on('finish', () => resolve());
-            uploadStream.on('error', reject);
-            fs.createReadStream(storedPath).pipe(uploadStream);
-          });
-        }
-
         const safeOriginalName = sanitizeZipFilename(file.originalname);
-        const meta: ZipPackageMeta = {
-          storedName: storedBasename,
-          originalName: safeOriginalName,
-          sizeBytes: file.size,
-          sizeFormatted: formatFileSize(file.size),
-          entryCount: inspection.entryCount,
-          entriesPreview: inspection.entriesPreview,
-          uploadedAt: Date.now(),
-        };
-
-        pushLog('upload', `Uploaded .zip package: ${safeOriginalName} (${meta.sizeFormatted})`);
-        saveDb();
-
-        res.json({ ok: true, zipFile: meta });
+        const result = finalizeZipFileOnDisk(
+          storedBasename,
+          storedPath,
+          safeOriginalName,
+          file.size
+        );
+        if (!result.ok) {
+          res.status(result.status).json({ error: result.error });
+          return;
+        }
+        res.json({ ok: true, zipFile: result.zipFile });
       } catch {
         if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
         res.status(500).json({ error: 'Failed to process uploaded .zip archive.' });
@@ -957,6 +1291,11 @@ async function startServer() {
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.sendFile(resolvedPath);
         return;
+      }
+
+      const pendingSync = pendingGridFsUploads.get(safeBasename);
+      if (pendingSync) {
+        await pendingSync;
       }
 
       // Restore from MongoDB GridFS if container restarted on Render
