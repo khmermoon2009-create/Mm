@@ -190,9 +190,12 @@ export function OwnerDashboard({
   const [modYoutube, setModYoutube] = useState('');
   const [sourceMode, setSourceMode] = useState<'zip' | 'url'>('zip');
   const [modZipFile, setModZipFile] = useState<ZipPackageMeta | null>(null);
+  const [modExtraZipFile, setModExtraZipFile] = useState<ZipPackageMeta | null>(null);
   const [modDownloadUrl, setModDownloadUrl] = useState('');
   const [uploadingPackage, setUploadingPackage] = useState(false);
+  const [uploadingExtraPackage, setUploadingExtraPackage] = useState(false);
   const [autoUpdatingPackage, setAutoUpdatingPackage] = useState(false);
+  const [autoUpdatingExtraPackage, setAutoUpdatingExtraPackage] = useState(false);
   const [editingIsLocalMod, setEditingIsLocalMod] = useState(false);
   const [savingMod, setSavingMod] = useState(false);
   const [modError, setModError] = useState<string | null>(null);
@@ -512,9 +515,11 @@ export function OwnerDashboard({
     setModYoutube('');
     setSourceMode('zip');
     setModZipFile(null);
+    setModExtraZipFile(null);
     setModDownloadUrl('');
     setEditingIsLocalMod(false);
     setAutoUpdatingPackage(false);
+    setAutoUpdatingExtraPackage(false);
     setModError(null);
   }
 
@@ -531,14 +536,19 @@ export function OwnerDashboard({
     setModBadge(mod.badge || 'NEW');
     setModFeatures((mod.features || []).join('\n'));
     setModYoutube(mod.youtubeUrl || '');
-    if (mod.zipFile) {
+    if (mod.zipFile || mod.extraZipFile) {
       setSourceMode('zip');
-      setModZipFile(mod.zipFile);
+      setModZipFile(mod.zipFile || null);
+      setModExtraZipFile(mod.extraZipFile || null);
       setModDownloadUrl('');
-      setEditingIsLocalMod(isLocalOfflinePackage(mod.zipFile.storedName));
+      setEditingIsLocalMod(
+        isLocalOfflinePackage(mod.zipFile?.storedName) ||
+          isLocalOfflinePackage(mod.extraZipFile?.storedName)
+      );
     } else {
       setSourceMode('url');
       setModZipFile(null);
+      setModExtraZipFile(null);
       setModDownloadUrl(mod.downloadUrl || '');
       setEditingIsLocalMod(false);
     }
@@ -558,7 +568,7 @@ export function OwnerDashboard({
 
     if (editModId !== null) {
       setAutoUpdatingPackage(true);
-      const patchRes = await updateModPackageApi(token, editModId, uploaded, uploaded.sizeFormatted);
+      const patchRes = await updateModPackageApi(token, editModId, uploaded, uploaded.sizeFormatted, 'primary');
       setAutoUpdatingPackage(false);
 
       if (!patchRes.ok || !patchRes.mod) {
@@ -579,16 +589,62 @@ export function OwnerDashboard({
     }
   }
 
+  async function handleExtraZipPackageChange(uploaded: ZipPackageMeta | null) {
+    setModError(null);
+    setModExtraZipFile(uploaded);
+    if (uploaded && !modTitle.trim()) {
+      setModTitle(deriveModTitleFromZipName(uploaded.originalName));
+    }
+    if (uploaded && !modZipFile && !modSize.trim()) {
+      setModSize(uploaded.sizeFormatted);
+    }
+
+    if (editModId !== null) {
+      setAutoUpdatingExtraPackage(true);
+      const patchRes = await updateModPackageApi(
+        token,
+        editModId,
+        uploaded,
+        modZipFile?.sizeFormatted || uploaded?.sizeFormatted,
+        'extra'
+      );
+      setAutoUpdatingExtraPackage(false);
+
+      if (!patchRes.ok || !patchRes.mod) {
+        setModError(patchRes.error || 'Failed to update companion .xapk/.apk file.');
+        onNotify('error', patchRes.error || 'Failed to update companion file.');
+        return;
+      }
+
+      const updatedMod = patchRes.mod;
+      setModExtraZipFile(updatedMod.extraZipFile ?? uploaded);
+      setMods((prev) => prev.map((m) => (m.id === updatedMod.id ? updatedMod : m)));
+      onModsChanged();
+      onNotify(
+        'success',
+        uploaded
+          ? `Attached ${uploaded.originalName} to "${updatedMod.title}" immediately!`
+          : `Removed companion file from "${updatedMod.title}".`
+      );
+    }
+  }
+
   async function handleSaveMod(e: React.FormEvent) {
     e.preventDefault();
     setModError(null);
 
-    if (uploadingPackage || autoUpdatingPackage) {
+    if (
+      uploadingPackage ||
+      uploadingExtraPackage ||
+      autoUpdatingPackage ||
+      autoUpdatingExtraPackage
+    ) {
       setModError('Please wait for the file upload & sync to complete.');
       return;
     }
 
     const activeZip = sourceMode === 'zip' ? modZipFile : null;
+    const activeExtraZip = sourceMode === 'zip' ? modExtraZipFile : null;
     const activeUrl = sourceMode === 'url' ? modDownloadUrl.trim() : '';
 
     const check = validateModInput({
@@ -597,7 +653,7 @@ export function OwnerDashboard({
       category: modCategory,
       desc: modDesc,
       downloadUrl: activeUrl,
-      hasZipFile: Boolean(activeZip),
+      hasZipFile: Boolean(activeZip || activeExtraZip),
       youtubeUrl: modYoutube,
     });
 
@@ -621,12 +677,19 @@ export function OwnerDashboard({
       images: modImages,
       author: modAuthor.trim() || 'Loch',
       version: modVersion.trim() || '1.0',
-      size: modSize.trim() || (activeZip ? activeZip.sizeFormatted : '15MB'),
+      size:
+        modSize.trim() ||
+        (activeZip
+          ? activeZip.sizeFormatted
+          : activeExtraZip
+          ? activeExtraZip.sizeFormatted
+          : '15MB'),
       badge: modBadge,
       features,
       youtubeUrl: modYoutube.trim(),
       downloadUrl: activeUrl,
       zipFile: activeZip,
+      extraZipFile: activeExtraZip,
     });
     setSavingMod(false);
 
@@ -1479,7 +1542,7 @@ export function OwnerDashboard({
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display flex items-center gap-2 text-lg font-bold">
               <PlusCircle className="h-5 w-5 text-[var(--primary)]" />
-              {editModId ? 'Edit Mod & Package (.zip / .apk / .lua)' : 'Add Mod & Upload (.zip / .apk / .lua)'}
+              {editModId ? 'Edit Mod & Package (.zip / .apk / .xapk / .lua)' : 'Add Mod & Upload (.zip / .apk / .xapk / .lua)'}
             </h2>
             {editModId && (
               <button
@@ -1499,7 +1562,7 @@ export function OwnerDashboard({
                   EDITING MOD #{editModId}
                 </span>
                 <p className="truncate font-semibold text-[var(--text-main)]">
-                  {modTitle || 'Selected Mod'} — Upload/Replace .zip, .apk, or .lua below to update immediately
+                  {modTitle || 'Selected Mod'} — Upload/Replace .zip, .apk, .xapk, or .lua below to update immediately
                 </p>
               </div>
               <button
@@ -1621,7 +1684,7 @@ export function OwnerDashboard({
                     }`}
                   >
                     <FileArchive className="h-3.5 w-3.5" />
-                    Upload .zip / .apk / .lua
+                    Upload .zip / .apk / .xapk / .lua
                   </button>
                   <button
                     type="button"
@@ -1639,17 +1702,46 @@ export function OwnerDashboard({
               </div>
 
               {sourceMode === 'zip' ? (
-                <ZipUploader
-                  token={token}
-                  value={modZipFile}
-                  isEditingExisting={editModId !== null}
-                  autoUpdating={autoUpdatingPackage}
-                  forceOnlineMode={editModId !== null && !editingIsLocalMod}
-                  onUploadingChange={setUploadingPackage}
-                  onChange={(uploaded) => {
-                    void handleZipPackageChange(uploaded);
-                  }}
-                />
+                <div className="space-y-4">
+                  <ZipUploader
+                    token={token}
+                    value={modZipFile}
+                    isEditingExisting={editModId !== null}
+                    autoUpdating={autoUpdatingPackage}
+                    forceOnlineMode={editModId !== null && !editingIsLocalMod}
+                    onUploadingChange={setUploadingPackage}
+                    onChange={(uploaded) => {
+                      void handleZipPackageChange(uploaded);
+                    }}
+                  />
+
+                  <div className="rounded-lg border border-red-500/30 bg-red-950/15 p-3.5">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono-tabular text-[11px] font-bold tracking-wide text-red-400 uppercase">
+                        + Second Package (.apk / .xapk in same Mod)
+                      </span>
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        Optional — upload both .apk &amp; .xapk together
+                      </span>
+                    </div>
+                    <ZipUploader
+                      token={token}
+                      value={modExtraZipFile}
+                      isEditingExisting={editModId !== null}
+                      autoUpdating={autoUpdatingExtraPackage}
+                      forceOnlineMode={editModId !== null && !editingIsLocalMod}
+                      hideModeBar
+                      acceptExtensions={['.apk', '.xapk']}
+                      customPromptTitle="Upload companion .xapk or .apk into this same mod"
+                      customPromptSubtitle="Lets players choose between .apk and .xapk in Confirm Download"
+                      customButtonLabel="Add .xapk / .apk (Dual Package)"
+                      onUploadingChange={setUploadingExtraPackage}
+                      onChange={(uploaded) => {
+                        void handleExtraZipPackageChange(uploaded);
+                      }}
+                    />
+                  </div>
+                </div>
               ) : (
                 <input
                   type="url"
@@ -1769,13 +1861,19 @@ export function OwnerDashboard({
             <div className="flex flex-col gap-2 sm:flex-row">
               <button
                 type="submit"
-                disabled={savingMod || uploadingPackage || autoUpdatingPackage}
+                disabled={
+                  savingMod ||
+                  uploadingPackage ||
+                  uploadingExtraPackage ||
+                  autoUpdatingPackage ||
+                  autoUpdatingExtraPackage
+                }
                 className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-[var(--primary)] py-3 text-sm font-bold text-white transition hover:bg-[var(--primary-hover)] disabled:opacity-60 cursor-pointer"
               >
                 <Plus className="h-4 w-4" />
-                {uploadingPackage
+                {uploadingPackage || uploadingExtraPackage
                   ? 'Uploading File...'
-                  : autoUpdatingPackage
+                  : autoUpdatingPackage || autoUpdatingExtraPackage
                   ? 'Updating Mod...'
                   : savingMod
                   ? 'Saving...'
@@ -1813,11 +1911,21 @@ export function OwnerDashboard({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-sm font-bold">{mod.title}</span>
-                        {mod.zipFile ? (
-                          <span className="font-mono-tabular inline-flex items-center gap-1 rounded border border-red-500/35 bg-red-950/30 px-2 py-0.5 text-[10px] font-semibold text-red-400">
-                            <FileArchive className="h-3 w-3" />
-                            {mod.zipFile.originalName} ({mod.zipFile.sizeFormatted})
-                          </span>
+                        {mod.zipFile || mod.extraZipFile ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {mod.zipFile && (
+                              <span className="font-mono-tabular inline-flex items-center gap-1 rounded border border-red-500/35 bg-red-950/30 px-2 py-0.5 text-[10px] font-semibold text-red-400">
+                                <FileArchive className="h-3 w-3" />
+                                {mod.zipFile.originalName} ({mod.zipFile.sizeFormatted})
+                              </span>
+                            )}
+                            {mod.extraZipFile && (
+                              <span className="font-mono-tabular inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-950/30 px-2 py-0.5 text-[10px] font-semibold text-emerald-400">
+                                <FileArchive className="h-3 w-3" />
+                                {mod.extraZipFile.originalName} ({mod.extraZipFile.sizeFormatted})
+                              </span>
+                            )}
+                          </div>
                         ) : (
                           <span className="font-mono-tabular inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-muted)]">
                             <LinkIcon className="h-3 w-3" />
@@ -1830,10 +1938,10 @@ export function OwnerDashboard({
                       </p>
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
-                      {mod.zipFile && (
+                      {(mod.zipFile || mod.extraZipFile) && (
                         <a
                           href={`/api/mods/${mod.id}/download`}
-                          aria-label={`Download .zip for ${mod.title}`}
+                          aria-label={`Download package for ${mod.title}`}
                           className="flex h-9 w-9 items-center justify-center rounded-lg border border-red-500/35 bg-red-950/30 text-red-400 hover:bg-[var(--primary)] hover:text-white"
                         >
                           <Download className="h-4 w-4" />

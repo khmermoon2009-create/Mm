@@ -17,7 +17,7 @@ import {
   Youtube,
 } from 'lucide-react';
 import type { ModItem, ModStatsEntry } from '../types/mod';
-import { getPackageExtension, getYouTubeId } from '../utils/modUtils';
+import { getModPackages, getPackageExtension, getYouTubeId } from '../utils/modUtils';
 
 interface ModDetailModalProps {
   mod: ModItem | null;
@@ -62,9 +62,16 @@ export function ModDetailModal({
       : [];
   const youtubeId = getYouTubeId(mod.youtubeUrl);
   const currentImg = images.length > 0 ? images[imgIndex % images.length] : '';
-  const packageExt = mod.zipFile ? getPackageExtension(mod.zipFile.originalName) : null;
+  const { apk, xapk, all: attachedPackages } = getModPackages(mod);
+  const hasDualApkXapk = Boolean(apk && xapk);
+  const primaryPkg = attachedPackages[0] || null;
+  const packageExt = primaryPkg ? getPackageExtension(primaryPkg.originalName) : null;
   const PackageIcon =
-    packageExt === '.apk' ? Smartphone : packageExt === '.lua' ? FileCode2 : FileArchive;
+    packageExt === '.apk' || packageExt === '.xapk' || hasDualApkXapk
+      ? Smartphone
+      : packageExt === '.lua'
+      ? FileCode2
+      : FileArchive;
 
   return (
     <div
@@ -170,30 +177,42 @@ export function ModDetailModal({
               )}
             </div>
 
-            {mod.zipFile && (
-              <div className="space-y-2 border-t border-[var(--border)] bg-[var(--surface-elevated)]/60 p-4">
-                <div className="font-mono-tabular flex items-center justify-between gap-2 text-xs font-bold text-emerald-400">
-                  <span className="flex items-center gap-1.5 truncate">
-                    <PackageIcon className="h-4 w-4 shrink-0" />
-                    <span className="truncate">{mod.zipFile.originalName}</span>
-                  </span>
-                  <span className="shrink-0">
-                    {packageExt === '.lua'
-                      ? `${mod.zipFile.entryCount} lines`
-                      : `${mod.zipFile.entryCount} files`}
-                  </span>
-                </div>
-                {mod.zipFile.entriesPreview.length > 0 && (
-                  <p className="font-mono-tabular truncate text-[11px] text-[var(--text-muted)]">
-                    Contains: {mod.zipFile.entriesPreview.join(', ')}
-                  </p>
-                )}
-                {mod.zipFile.sha256 && (
-                  <p className="font-mono-tabular flex items-center gap-1.5 truncate text-[11px] text-[var(--text-muted)]">
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                    <span className="truncate">SHA-256: {mod.zipFile.sha256}</span>
-                  </p>
-                )}
+            {attachedPackages.length > 0 && (
+              <div className="divide-y divide-[var(--border)] border-t border-[var(--border)] bg-[var(--surface-elevated)]/60">
+                {attachedPackages.map((pkg, idx) => {
+                  const ext = getPackageExtension(pkg.originalName);
+                  const PkgIcon =
+                    ext === '.apk' || ext === '.xapk'
+                      ? Smartphone
+                      : ext === '.lua'
+                      ? FileCode2
+                      : FileArchive;
+                  return (
+                    <div key={`${pkg.storedName}-${idx}`} className="space-y-1.5 p-4">
+                      <div className="font-mono-tabular flex items-center justify-between gap-2 text-xs font-bold text-emerald-400">
+                        <span className="flex items-center gap-1.5 truncate">
+                          <PkgIcon className="h-4 w-4 shrink-0" />
+                          <span className="truncate">{pkg.originalName}</span>
+                        </span>
+                        <span className="shrink-0">
+                          {pkg.sizeFormatted} ·{' '}
+                          {ext === '.lua' ? `${pkg.entryCount} lines` : `${pkg.entryCount} files`}
+                        </span>
+                      </div>
+                      {pkg.entriesPreview.length > 0 && (
+                        <p className="font-mono-tabular truncate text-[11px] text-[var(--text-muted)]">
+                          Contains: {pkg.entriesPreview.join(', ')}
+                        </p>
+                      )}
+                      {pkg.sha256 && (
+                        <p className="font-mono-tabular flex items-center gap-1.5 truncate text-[11px] text-[var(--text-muted)]">
+                          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                          <span className="truncate">SHA-256: {pkg.sha256}</span>
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -256,7 +275,13 @@ export function ModDetailModal({
                 className="flex min-h-11 min-w-36 flex-1 items-center justify-center gap-2 rounded-lg bg-[var(--primary)] px-4 py-2.5 text-sm font-bold text-white transition hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap"
               >
                 <Download className="h-4 w-4" />
-                <span>{packageExt ? `Download ${packageExt}` : 'Download'}</span>
+                <span>
+                  {hasDualApkXapk
+                    ? 'Download .apk / .xapk'
+                    : packageExt
+                    ? `Download ${packageExt}`
+                    : 'Download'}
+                </span>
               </button>
 
               {youtubeId && (

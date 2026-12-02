@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -11,12 +11,17 @@ import {
   X,
 } from 'lucide-react';
 import type { ModItem } from '../types/mod';
-import { getPackageExtension } from '../utils/modUtils';
+import {
+  getModPackageExtension,
+  getModPackages,
+  getPackageExtension,
+  type PackageExtension,
+} from '../utils/modUtils';
 
 interface DownloadConfirmModalProps {
   mod: ModItem | null;
   onCancel: () => void;
-  onConfirm: (mod: ModItem) => void;
+  onConfirm: (mod: ModItem, selectedFormat?: PackageExtension | null) => void;
 }
 
 const PRE_DOWNLOAD_TIPS = [
@@ -24,19 +29,19 @@ const PRE_DOWNLOAD_TIPS = [
     icon: AlertTriangle,
     title: '1. Uninstall the Original Game First',
     detail:
-      'Remove the existing Manok Na Pula app or any older version from your device before installing the new .apk to avoid signature conflicts or "App Not Installed" errors.',
+      'Remove the existing Manok Na Pula app or any older version from your device before installing the new .apk / .xapk to avoid signature conflicts or "App Not Installed" errors.',
   },
   {
     icon: Smartphone,
     title: '2. Enable Install Unknown Apps',
     detail:
-      'Open Settings > Security and turn on "Allow from this source" for Chrome or your File Manager so Android allows the .apk installation.',
+      'Open Settings > Security and turn on "Allow from this source" for Chrome or your File Manager so Android allows the .apk / .xapk installation.',
   },
   {
     icon: HardDrive,
-    title: '3. Check Storage Space & File Format (.apk / .zip / .lua)',
+    title: '3. Check Storage Space & File Format (.apk / .xapk / .zip / .lua)',
     detail:
-      'Keep at least 2x the package size in free storage. If you download a .zip file, extract it with ZArchiver first before installing.',
+      'Keep at least 2x the package size in free storage. If you download a .zip or .xapk file, use ZArchiver or an XAPK installer first before installing.',
   },
 ];
 
@@ -45,6 +50,25 @@ export function DownloadConfirmModal({
   onCancel,
   onConfirm,
 }: DownloadConfirmModalProps) {
+  const [selectedFormat, setSelectedFormat] = useState<PackageExtension | null>(null);
+
+  useEffect(() => {
+    if (!mod) {
+      setSelectedFormat(null);
+      return;
+    }
+    const { apk, xapk, primary } = getModPackages(mod);
+    if (apk) {
+      setSelectedFormat('.apk');
+    } else if (xapk) {
+      setSelectedFormat('.xapk');
+    } else if (primary) {
+      setSelectedFormat(getPackageExtension(primary.originalName));
+    } else {
+      setSelectedFormat(getModPackageExtension(mod));
+    }
+  }, [mod]);
+
   useEffect(() => {
     if (!mod) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -56,10 +80,27 @@ export function DownloadConfirmModal({
 
   if (!mod) return null;
 
-  const packageExt = mod.zipFile ? getPackageExtension(mod.zipFile.originalName) : null;
+  const { apk, xapk, primary, extra } = getModPackages(mod);
+  const activePkg =
+    selectedFormat === '.apk' && apk
+      ? apk
+      : selectedFormat === '.xapk' && xapk
+      ? xapk
+      : primary || extra;
+  const packageExt = activePkg
+    ? getPackageExtension(activePkg.originalName)
+    : getModPackageExtension(mod);
   const PackageIcon =
-    packageExt === '.apk' ? Smartphone : packageExt === '.lua' ? FileCode2 : FileArchive;
-  const targetName = mod.zipFile?.originalName || `${mod.title}.zip`;
+    packageExt === '.apk' || packageExt === '.xapk'
+      ? Smartphone
+      : packageExt === '.lua'
+      ? FileCode2
+      : FileArchive;
+  const targetName = activePkg?.originalName || `${mod.title}.zip`;
+  const targetSize = activePkg?.sizeFormatted || mod.size || 'Package';
+  const showApkXapkSelector =
+    Boolean(apk || xapk || packageExt === '.apk' || packageExt === '.xapk');
+  const hasBothApkAndXapk = Boolean(apk && xapk);
 
   return (
     <div
@@ -106,7 +147,7 @@ export function DownloadConfirmModal({
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-[var(--accent-bright)]" />
               <div>
                 <p className="font-display text-sm font-bold text-[var(--text-main)]">
-                  Please Delete Game Manok Na Pula before installing .apk
+                  Please Delete Game Manok Na Pula before installing .apk / .xapk
                 </p>
                 <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
                   Uninstall any older or original version of Manok Na Pula from your device first to prevent &quot;App Not Installed&quot; errors.
@@ -128,16 +169,88 @@ export function DownloadConfirmModal({
                 </p>
               </div>
               <span className="font-mono-tabular shrink-0 text-xs font-semibold text-[var(--text-main)]">
-                {mod.size || mod.zipFile?.sizeFormatted || 'Package'}
+                {targetSize}
               </span>
             </div>
-            {mod.zipFile?.sha256 && (
+            {activePkg?.sha256 && (
               <p className="font-mono-tabular mt-2 flex items-center gap-1.5 truncate border-t border-[var(--border)] pt-2 text-[11px] text-emerald-500">
                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">SHA-256: {mod.zipFile.sha256}</span>
+                <span className="truncate">SHA-256: {activePkg.sha256}</span>
               </p>
             )}
           </div>
+
+          {/* Select .apk or .xapk (Right above the 3 Tips) */}
+          {showApkXapkSelector && (
+            <div className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-color)]/75 p-3.5">
+              <div className="mb-2.5 flex items-center justify-between gap-2">
+                <span className="font-display text-xs font-bold tracking-wide text-[var(--text-main)] uppercase">
+                  Select .apk or .xapk
+                </span>
+                <span className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                  {hasBothApkAndXapk
+                    ? 'Both formats ready'
+                    : apk
+                    ? '.apk attached'
+                    : '.xapk attached'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={!apk && packageExt !== '.apk'}
+                  onClick={() => setSelectedFormat('.apk')}
+                  className={`flex flex-col items-start rounded-lg border p-2.5 text-left transition ${
+                    !apk && packageExt !== '.apk'
+                      ? 'border-[var(--border)] bg-[var(--card-bg)]/40 opacity-45 cursor-not-allowed'
+                      : selectedFormat === '.apk'
+                      ? 'border-[var(--primary)] bg-red-500/15 ring-1 ring-[var(--primary)]/50 cursor-pointer'
+                      : 'border-[var(--border)] bg-[var(--card-bg)] hover:border-[var(--primary)] cursor-pointer'
+                  }`}
+                >
+                  <div className="flex w-full items-center justify-between gap-1.5">
+                    <span className="font-mono-tabular inline-flex items-center gap-1 text-xs font-bold text-[var(--text-main)]">
+                      <Smartphone className="h-3.5 w-3.5 text-[var(--primary)]" />
+                      .apk
+                    </span>
+                    <span className="font-mono-tabular text-[10px] font-semibold text-[var(--text-muted)]">
+                      {apk ? apk.sizeFormatted : packageExt === '.apk' ? targetSize : 'N/A'}
+                    </span>
+                  </div>
+                  <span className="font-mono-tabular mt-1 w-full truncate text-[11px] text-[var(--text-muted)]">
+                    {apk ? apk.originalName : packageExt === '.apk' ? targetName : 'Not attached'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={!xapk && packageExt !== '.xapk'}
+                  onClick={() => setSelectedFormat('.xapk')}
+                  className={`flex flex-col items-start rounded-lg border p-2.5 text-left transition ${
+                    !xapk && packageExt !== '.xapk'
+                      ? 'border-[var(--border)] bg-[var(--card-bg)]/40 opacity-45 cursor-not-allowed'
+                      : selectedFormat === '.xapk'
+                      ? 'border-[var(--primary)] bg-red-500/15 ring-1 ring-[var(--primary)]/50 cursor-pointer'
+                      : 'border-[var(--border)] bg-[var(--card-bg)] hover:border-[var(--primary)] cursor-pointer'
+                  }`}
+                >
+                  <div className="flex w-full items-center justify-between gap-1.5">
+                    <span className="font-mono-tabular inline-flex items-center gap-1 text-xs font-bold text-[var(--text-main)]">
+                      <Smartphone className="h-3.5 w-3.5 text-emerald-400" />
+                      .xapk
+                    </span>
+                    <span className="font-mono-tabular text-[10px] font-semibold text-[var(--text-muted)]">
+                      {xapk ? xapk.sizeFormatted : packageExt === '.xapk' ? targetSize : 'N/A'}
+                    </span>
+                  </div>
+                  <span className="font-mono-tabular mt-1 w-full truncate text-[11px] text-[var(--text-muted)]">
+                    {xapk ? xapk.originalName : packageExt === '.xapk' ? targetName : 'Not attached'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Installation Checklist */}
           <div>
@@ -167,7 +280,7 @@ export function DownloadConfirmModal({
         </div>
 
         {/* Footer Actions */}
-        <div className="flex flex-wrap items-center justify-end gap-2.5 border-t border-[var(--border)] bg-[var(--nav-bg)] px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border)] bg-[var(--nav-bg)] px-5 py-3.5">
           <button
             type="button"
             onClick={onCancel}
@@ -175,16 +288,46 @@ export function DownloadConfirmModal({
           >
             Cancel
           </button>
-          <button
-            type="button"
-            onClick={() => onConfirm(mod)}
-            className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-[var(--primary)] px-5 text-xs font-bold text-white transition hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap sm:flex-initial"
-          >
-            <Download className="h-4 w-4" />
-            <span>
-              {packageExt ? `Confirm & Download ${packageExt}` : 'Confirm & Download'}
-            </span>
-          </button>
+
+          {hasBothApkAndXapk ? (
+            <>
+              <button
+                type="button"
+                onClick={() => onConfirm(mod, '.apk')}
+                className={`flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-lg px-4 text-xs font-bold transition cursor-pointer whitespace-nowrap sm:flex-initial ${
+                  selectedFormat === '.apk'
+                    ? 'bg-[var(--primary)] text-white hover:bg-[var(--primary-hover)]'
+                    : 'border border-red-500/50 bg-red-950/35 text-red-200 hover:bg-[var(--primary)] hover:text-white'
+                }`}
+              >
+                <Download className="h-4 w-4" />
+                <span>Download .apk</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onConfirm(mod, '.xapk')}
+                className={`flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-lg px-4 text-xs font-bold transition cursor-pointer whitespace-nowrap sm:flex-initial ${
+                  selectedFormat === '.xapk'
+                    ? 'bg-[var(--primary)] text-white hover:bg-[var(--primary-hover)]'
+                    : 'border border-red-500/50 bg-red-950/35 text-red-200 hover:bg-[var(--primary)] hover:text-white'
+                }`}
+              >
+                <Download className="h-4 w-4" />
+                <span>Download .xapk</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onConfirm(mod, packageExt)}
+              className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-[var(--primary)] px-5 text-xs font-bold text-white transition hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap sm:flex-initial"
+            >
+              <Download className="h-4 w-4" />
+              <span>
+                {packageExt ? `Confirm & Download ${packageExt}` : 'Confirm & Download'}
+              </span>
+            </button>
+          )}
         </div>
       </div>
     </div>

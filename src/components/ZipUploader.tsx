@@ -38,6 +38,11 @@ interface ZipUploaderProps {
   autoUpdating?: boolean;
   forceOnlineMode?: boolean;
   onUploadingChange?: (uploading: boolean) => void;
+  acceptExtensions?: Array<'.zip' | '.apk' | '.xapk' | '.lua'>;
+  customPromptTitle?: string;
+  customPromptSubtitle?: string;
+  customButtonLabel?: string;
+  hideModeBar?: boolean;
 }
 
 export function ZipUploader({
@@ -48,6 +53,11 @@ export function ZipUploader({
   autoUpdating = false,
   forceOnlineMode = false,
   onUploadingChange,
+  acceptExtensions = ['.zip', '.apk', '.xapk', '.lua'],
+  customPromptTitle,
+  customPromptSubtitle,
+  customButtonLabel,
+  hideModeBar = false,
 }: ZipUploaderProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -100,10 +110,13 @@ export function ZipUploader({
     const lowerName = file.name.toLowerCase();
     const isZip = lowerName.endsWith('.zip');
     const isApk = lowerName.endsWith('.apk');
+    const isXapk = lowerName.endsWith('.xapk');
     const isLua = lowerName.endsWith('.lua');
+    const detectedExt = isXapk ? '.xapk' : isApk ? '.apk' : isLua ? '.lua' : isZip ? '.zip' : null;
 
-    if (!isZip && !isApk && !isLua) {
-      setError('Please select a valid .zip, .apk, or .lua file.');
+    if (!detectedExt || !acceptExtensions.includes(detectedExt)) {
+      const allowedLabel = acceptExtensions.join(', ');
+      setError(`Please select a valid ${allowedLabel} file.`);
       return;
     }
 
@@ -118,13 +131,15 @@ export function ZipUploader({
       return;
     }
 
-    if (isZip || isApk) {
+    if (isZip || isApk || isXapk) {
       try {
         const headerBuffer = await file.slice(0, 4).arrayBuffer();
         const headerBytes = new Uint8Array(headerBuffer);
         if (!isZipMagicBytes(headerBytes)) {
           setError(
-            isApk
+            isXapk
+              ? 'Invalid file header. Only genuine .xapk packages are accepted.'
+              : isApk
               ? 'Invalid file header. Only genuine .apk packages are accepted.'
               : 'Invalid file header. Only genuine .zip archives are accepted.'
           );
@@ -216,51 +231,66 @@ export function ZipUploader({
 
   const uploadedExt = getPackageExtension(value?.originalName);
   const UploadedIcon =
-    uploadedExt === '.apk' ? Smartphone : uploadedExt === '.lua' ? FileCode2 : FileArchive;
+    uploadedExt === '.apk' || uploadedExt === '.xapk'
+      ? Smartphone
+      : uploadedExt === '.lua'
+      ? FileCode2
+      : FileArchive;
   const isStoredOffline = isLocalOfflinePackage(value?.storedName);
+
+  const acceptAttr = [
+    ...acceptExtensions,
+    ...(acceptExtensions.includes('.zip') ? ['application/zip'] : []),
+    ...(acceptExtensions.includes('.apk') || acceptExtensions.includes('.xapk')
+      ? ['application/vnd.android.package-archive', 'application/octet-stream']
+      : ['application/octet-stream']),
+    ...(acceptExtensions.includes('.lua') ? ['text/plain', 'text/x-lua'] : []),
+  ].join(',');
 
   return (
     <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-color)] px-3 py-2">
-        <div className="flex items-center gap-2 text-xs">
-          {effectiveLocalOnly ? (
-            <WifiOff className="h-3.5 w-3.5 text-emerald-400" />
-          ) : (
-            <HardDrive className="h-3.5 w-3.5 text-[var(--primary)]" />
-          )}
-          <span className="font-medium text-[var(--text-main)]">
-            {effectiveLocalOnly
-              ? 'Local Offline Only (This Device)'
-              : isEditingExisting
-              ? 'Online Server Upload (Updates Mod Immediately)'
-              : 'Online Server Upload (Use Internet)'}
-          </span>
-        </div>
+      {!hideModeBar && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-color)] px-3 py-2">
+          <div className="flex items-center gap-2 text-xs">
+            {effectiveLocalOnly ? (
+              <WifiOff className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <HardDrive className="h-3.5 w-3.5 text-[var(--primary)]" />
+            )}
+            <span className="font-medium text-[var(--text-main)]">
+              {effectiveLocalOnly
+                ? 'Local Offline Only (This Device)'
+                : isEditingExisting
+                ? 'Online Server Upload (Updates Mod Immediately)'
+                : 'Online Server Upload (Use Internet)'}
+            </span>
+          </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            if (!forceOnlineMode) setLocalOnly((v) => !v);
-          }}
-          disabled={uploading || forceOnlineMode}
-          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-bold transition whitespace-nowrap ${
-            forceOnlineMode
-              ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300 opacity-85 cursor-not-allowed'
-              : effectiveLocalOnly
-              ? 'border-amber-500/50 bg-amber-950/40 text-amber-300 cursor-pointer'
-              : 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300 hover:border-[var(--primary)] cursor-pointer'
-          }`}
-        >
-          <WifiOff className="h-3 w-3" />
-          <span>{effectiveLocalOnly ? 'Offline Only: ON' : 'Use Internet: ON'}</span>
-        </button>
-      </div>
+          <button
+            type="button"
+            onClick={() => {
+              if (!forceOnlineMode) setLocalOnly((v) => !v);
+            }}
+            disabled={uploading || forceOnlineMode}
+            className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-bold transition whitespace-nowrap ${
+              forceOnlineMode
+                ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300 opacity-85 cursor-not-allowed'
+                : effectiveLocalOnly
+                ? 'border-amber-500/50 bg-amber-950/40 text-amber-300 cursor-pointer'
+                : 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300 hover:border-[var(--primary)] cursor-pointer'
+            }`}
+          >
+            <WifiOff className="h-3 w-3" />
+            <span>{effectiveLocalOnly ? 'Offline Only: ON' : 'Use Internet: ON'}</span>
+          </button>
+        </div>
+      )}
 
       <input
         ref={inputRef}
         type="file"
-        accept=".zip,.apk,.lua,application/zip,application/vnd.android.package-archive,application/octet-stream,text/plain,text/x-lua"
-        aria-label="Upload .zip, .apk, or .lua package file"
+        accept={acceptAttr}
+        aria-label={`Upload ${acceptExtensions.join(', ')} package file`}
         data-testid="zip-file-input"
         className="hidden"
         onChange={(e) => {
@@ -415,16 +445,18 @@ export function ZipUploader({
             <>
               <UploadCloud className="mx-auto mb-2 h-8 w-8 text-[var(--primary)]" />
               <p className="text-sm font-semibold">
-                {isEditingExisting
-                  ? 'Upload new .zip, .apk, or .lua to update this mod immediately'
-                  : 'Drop a .zip, .apk, or .lua file here'}
+                {customPromptTitle ||
+                  (isEditingExisting
+                    ? 'Upload new .zip, .apk, .xapk, or .lua to update this mod immediately'
+                    : 'Drop a .zip, .apk, .xapk, or .lua file here')}
               </p>
               <p className="mt-1 text-xs text-[var(--text-muted)]">
-                {effectiveLocalOnly
-                  ? 'Offline device storage only (not visible to internet visitors) · Up to 1 GB'
-                  : isEditingExisting
-                  ? 'Online server upload · Saves into this mod automatically right after upload'
-                  : 'Online server upload via internet · Verified .zip, .apk & .lua up to 1 GB'}
+                {customPromptSubtitle ||
+                  (effectiveLocalOnly
+                    ? 'Offline device storage only (not visible to internet visitors) · Up to 1 GB'
+                    : isEditingExisting
+                    ? 'Online server upload · Saves into this mod automatically right after upload'
+                    : 'Online server upload via internet · Verified .zip, .apk, .xapk & .lua up to 1 GB')}
               </p>
 
               <button
@@ -433,7 +465,7 @@ export function ZipUploader({
                 className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-bold text-white transition hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap"
               >
                 <FileArchive className="h-3.5 w-3.5" />
-                Choose .zip / .apk / .lua
+                {customButtonLabel || 'Choose .zip / .apk / .xapk / .lua'}
               </button>
             </>
           )}

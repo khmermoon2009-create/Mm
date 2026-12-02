@@ -133,12 +133,15 @@ export function AdminDashboard({
   const [featuresText, setFeaturesText] = useState('');
   const [youtubeUrl, setYoutubeUrl] = useState('');
 
-  // Download Source: .zip upload OR external URL
+  // Download Source: .zip upload OR external URL (+ optional companion .xapk / .apk)
   const [sourceMode, setSourceMode] = useState<'zip' | 'url'>('zip');
   const [zipFile, setZipFile] = useState<ZipPackageMeta | null>(null);
+  const [extraZipFile, setExtraZipFile] = useState<ZipPackageMeta | null>(null);
   const [downloadUrl, setDownloadUrl] = useState('');
   const [uploadingPackage, setUploadingPackage] = useState(false);
+  const [uploadingExtraPackage, setUploadingExtraPackage] = useState(false);
   const [autoUpdatingPackage, setAutoUpdatingPackage] = useState(false);
+  const [autoUpdatingExtraPackage, setAutoUpdatingExtraPackage] = useState(false);
   const [editingIsLocalMod, setEditingIsLocalMod] = useState(false);
   const [savingMod, setSavingMod] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -192,9 +195,11 @@ export function AdminDashboard({
     setYoutubeUrl('');
     setSourceMode('zip');
     setZipFile(null);
+    setExtraZipFile(null);
     setDownloadUrl('');
     setEditingIsLocalMod(false);
     setAutoUpdatingPackage(false);
+    setAutoUpdatingExtraPackage(false);
     setFormError(null);
   }
 
@@ -217,14 +222,19 @@ export function AdminDashboard({
   }
 
   function setModEditingSource(mod: ModItem) {
-    if (mod.zipFile) {
+    if (mod.zipFile || mod.extraZipFile) {
       setSourceMode('zip');
-      setZipFile(mod.zipFile);
+      setZipFile(mod.zipFile || null);
+      setExtraZipFile(mod.extraZipFile || null);
       setDownloadUrl('');
-      setEditingIsLocalMod(isLocalOfflinePackage(mod.zipFile.storedName));
+      setEditingIsLocalMod(
+        isLocalOfflinePackage(mod.zipFile?.storedName) ||
+          isLocalOfflinePackage(mod.extraZipFile?.storedName)
+      );
     } else {
       setSourceMode('url');
       setZipFile(null);
+      setExtraZipFile(null);
       setDownloadUrl(mod.downloadUrl || '');
       setEditingIsLocalMod(false);
     }
@@ -242,7 +252,7 @@ export function AdminDashboard({
 
     if (editId !== null) {
       setAutoUpdatingPackage(true);
-      const patchRes = await updateModPackageApi(token, editId, uploaded, uploaded.sizeFormatted);
+      const patchRes = await updateModPackageApi(token, editId, uploaded, uploaded.sizeFormatted, 'primary');
       setAutoUpdatingPackage(false);
 
       if (!patchRes.ok || !patchRes.mod) {
@@ -263,16 +273,62 @@ export function AdminDashboard({
     }
   }
 
+  async function handleExtraZipPackageChange(uploaded: ZipPackageMeta | null) {
+    setFormError(null);
+    setExtraZipFile(uploaded);
+    if (uploaded && !title.trim()) {
+      setTitle(deriveModTitleFromZipName(uploaded.originalName));
+    }
+    if (uploaded && !zipFile && !size.trim()) {
+      setSize(uploaded.sizeFormatted);
+    }
+
+    if (editId !== null) {
+      setAutoUpdatingExtraPackage(true);
+      const patchRes = await updateModPackageApi(
+        token,
+        editId,
+        uploaded,
+        zipFile?.sizeFormatted || uploaded?.sizeFormatted,
+        'extra'
+      );
+      setAutoUpdatingExtraPackage(false);
+
+      if (!patchRes.ok || !patchRes.mod) {
+        setFormError(patchRes.error || 'Failed to update companion .xapk/.apk file.');
+        onNotify('error', patchRes.error || 'Failed to update companion file.');
+        return;
+      }
+
+      const updatedMod = patchRes.mod;
+      setExtraZipFile(updatedMod.extraZipFile ?? uploaded);
+      setMods((prev) => prev.map((m) => (m.id === updatedMod.id ? updatedMod : m)));
+      onModsChanged();
+      onNotify(
+        'success',
+        uploaded
+          ? `Attached ${uploaded.originalName} to "${updatedMod.title}" immediately!`
+          : `Removed companion file from "${updatedMod.title}".`
+      );
+    }
+  }
+
   async function handleSaveMod(e: React.FormEvent) {
     e.preventDefault();
     setFormError(null);
 
-    if (uploadingPackage || autoUpdatingPackage) {
+    if (
+      uploadingPackage ||
+      uploadingExtraPackage ||
+      autoUpdatingPackage ||
+      autoUpdatingExtraPackage
+    ) {
       setFormError('Please wait for the file upload & sync to complete.');
       return;
     }
 
     const activeZip = sourceMode === 'zip' ? zipFile : null;
+    const activeExtraZip = sourceMode === 'zip' ? extraZipFile : null;
     const activeUrl = sourceMode === 'url' ? downloadUrl.trim() : '';
 
     const check = validateModInput({
@@ -281,7 +337,7 @@ export function AdminDashboard({
       category,
       desc,
       downloadUrl: activeUrl,
-      hasZipFile: Boolean(activeZip),
+      hasZipFile: Boolean(activeZip || activeExtraZip),
       youtubeUrl,
     });
 
@@ -305,12 +361,15 @@ export function AdminDashboard({
       images,
       author: author.trim() || 'Loch',
       version: version.trim() || '1.0',
-      size: size.trim() || (activeZip ? activeZip.sizeFormatted : '15MB'),
+      size:
+        size.trim() ||
+        (activeZip ? activeZip.sizeFormatted : activeExtraZip ? activeExtraZip.sizeFormatted : '15MB'),
       badge,
       features,
       youtubeUrl: youtubeUrl.trim(),
       downloadUrl: activeUrl,
       zipFile: activeZip,
+      extraZipFile: activeExtraZip,
     });
     setSavingMod(false);
 
@@ -680,7 +739,7 @@ export function AdminDashboard({
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <h2 className="font-display flex items-center gap-2 text-lg font-bold">
               <PlusCircle className="h-5 w-5 text-[var(--primary)]" />
-              {editId ? 'Edit Mod & Package (.zip / .apk / .lua)' : 'Add Mod & Upload (.zip / .apk / .lua)'}
+              {editId ? 'Edit Mod & Package (.zip / .apk / .xapk / .lua)' : 'Add Mod & Upload (.zip / .apk / .xapk / .lua)'}
             </h2>
             {editId && (
               <button
@@ -700,7 +759,7 @@ export function AdminDashboard({
                   EDITING MOD #{editId}
                 </span>
                 <p className="truncate font-semibold text-[var(--text-main)]">
-                  {title || 'Selected Mod'} — Upload/Replace .zip, .apk, or .lua below to update immediately
+                  {title || 'Selected Mod'} — Upload/Replace .zip, .apk, .xapk, or .lua below to update immediately
                 </p>
               </div>
               <button
@@ -826,7 +885,7 @@ export function AdminDashboard({
                     }`}
                   >
                     <FileArchive className="h-3.5 w-3.5" />
-                    Upload .zip / .apk / .lua
+                    Upload .zip / .apk / .xapk / .lua
                   </button>
                   <button
                     type="button"
@@ -844,17 +903,46 @@ export function AdminDashboard({
               </div>
 
               {sourceMode === 'zip' ? (
-                <ZipUploader
-                  token={token}
-                  value={zipFile}
-                  isEditingExisting={editId !== null}
-                  autoUpdating={autoUpdatingPackage}
-                  forceOnlineMode={editId !== null && !editingIsLocalMod}
-                  onUploadingChange={setUploadingPackage}
-                  onChange={(uploaded) => {
-                    void handleZipPackageChange(uploaded);
-                  }}
-                />
+                <div className="space-y-4">
+                  <ZipUploader
+                    token={token}
+                    value={zipFile}
+                    isEditingExisting={editId !== null}
+                    autoUpdating={autoUpdatingPackage}
+                    forceOnlineMode={editId !== null && !editingIsLocalMod}
+                    onUploadingChange={setUploadingPackage}
+                    onChange={(uploaded) => {
+                      void handleZipPackageChange(uploaded);
+                    }}
+                  />
+
+                  <div className="rounded-lg border border-red-500/30 bg-red-950/15 p-3.5">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono-tabular text-[11px] font-bold tracking-wide text-red-400 uppercase">
+                        + Second Package (.apk / .xapk in same Mod)
+                      </span>
+                      <span className="text-[11px] text-[var(--text-muted)]">
+                        Optional — upload both .apk &amp; .xapk together
+                      </span>
+                    </div>
+                    <ZipUploader
+                      token={token}
+                      value={extraZipFile}
+                      isEditingExisting={editId !== null}
+                      autoUpdating={autoUpdatingExtraPackage}
+                      forceOnlineMode={editId !== null && !editingIsLocalMod}
+                      hideModeBar
+                      acceptExtensions={['.apk', '.xapk']}
+                      customPromptTitle="Upload companion .xapk or .apk into this same mod"
+                      customPromptSubtitle="Lets players choose between .apk and .xapk in Confirm Download"
+                      customButtonLabel="Add .xapk / .apk (Dual Package)"
+                      onUploadingChange={setUploadingExtraPackage}
+                      onChange={(uploaded) => {
+                        void handleExtraZipPackageChange(uploaded);
+                      }}
+                    />
+                  </div>
+                </div>
               ) : (
                 <div>
                   <label
@@ -1010,13 +1098,19 @@ export function AdminDashboard({
             <div className="flex flex-col gap-2 sm:flex-row">
               <button
                 type="submit"
-                disabled={savingMod || uploadingPackage || autoUpdatingPackage}
+                disabled={
+                  savingMod ||
+                  uploadingPackage ||
+                  uploadingExtraPackage ||
+                  autoUpdatingPackage ||
+                  autoUpdatingExtraPackage
+                }
                 className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-[var(--primary)] py-3 text-sm font-bold text-white transition hover:bg-[var(--primary-hover)] disabled:opacity-60 cursor-pointer"
               >
                 <Plus className="h-4 w-4" />
-                {uploadingPackage
+                {uploadingPackage || uploadingExtraPackage
                   ? 'Uploading File...'
-                  : autoUpdatingPackage
+                  : autoUpdatingPackage || autoUpdatingExtraPackage
                   ? 'Updating Mod...'
                   : savingMod
                   ? 'Saving...'
@@ -1055,11 +1149,21 @@ export function AdminDashboard({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-sm font-bold">{mod.title}</span>
-                        {mod.zipFile ? (
-                          <span className="font-mono-tabular inline-flex items-center gap-1 rounded border border-red-500/35 bg-red-950/30 px-2 py-0.5 text-[10px] font-semibold text-red-400">
-                            <FileArchive className="h-3 w-3" />
-                            {mod.zipFile.originalName} ({mod.zipFile.sizeFormatted})
-                          </span>
+                        {mod.zipFile || mod.extraZipFile ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {mod.zipFile && (
+                              <span className="font-mono-tabular inline-flex items-center gap-1 rounded border border-red-500/35 bg-red-950/30 px-2 py-0.5 text-[10px] font-semibold text-red-400">
+                                <FileArchive className="h-3 w-3" />
+                                {mod.zipFile.originalName} ({mod.zipFile.sizeFormatted})
+                              </span>
+                            )}
+                            {mod.extraZipFile && (
+                              <span className="font-mono-tabular inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-emerald-950/30 px-2 py-0.5 text-[10px] font-semibold text-emerald-400">
+                                <FileArchive className="h-3 w-3" />
+                                {mod.extraZipFile.originalName} ({mod.extraZipFile.sizeFormatted})
+                              </span>
+                            )}
+                          </div>
                         ) : (
                           <span className="font-mono-tabular inline-flex items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface-elevated)] px-2 py-0.5 text-[10px] font-semibold text-[var(--text-muted)]">
                             <LinkIcon className="h-3 w-3" />

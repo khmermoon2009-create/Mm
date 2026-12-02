@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ModItem, ModStatsEntry } from '../types/mod';
-import { getPackageExtension, getYouTubeId, timeAgo } from '../utils/modUtils';
+import { getModPackages, getPackageExtension, getYouTubeId, timeAgo } from '../utils/modUtils';
 
 interface ModCardProps {
   mod: ModItem;
@@ -69,9 +69,16 @@ export function ModCard({
   }, [autoSlideEnabled, images.length, playingVideo]);
 
   const currentImg = images[imgIndex];
-  const packageExt = mod.zipFile ? getPackageExtension(mod.zipFile.originalName) : null;
+  const { apk, xapk, primary, extra } = getModPackages(mod);
+  const hasDualApkXapk = Boolean(apk && xapk);
+  const primaryPkg = primary || extra;
+  const packageExt = primaryPkg ? getPackageExtension(primaryPkg.originalName) : null;
   const PackageIcon =
-    packageExt === '.apk' ? Smartphone : packageExt === '.lua' ? FileCode2 : FileArchive;
+    packageExt === '.apk' || packageExt === '.xapk' || hasDualApkXapk
+      ? Smartphone
+      : packageExt === '.lua'
+      ? FileCode2
+      : FileArchive;
 
   return (
     <article
@@ -120,7 +127,9 @@ export function ModCard({
 
             <div className="pointer-events-none absolute inset-x-3 bottom-2.5 z-10 flex items-center justify-between text-[11px] font-medium text-white/90">
               <span className="font-mono-tabular truncate">
-                {packageExt
+                {hasDualApkXapk
+                  ? '.APK + .XAPK Package'
+                  : packageExt
                   ? `${packageExt.toUpperCase()} ${packageExt === '.lua' ? 'Script' : 'Package'}`
                   : mod.badge || 'Release'}
               </span>
@@ -197,11 +206,17 @@ export function ModCard({
           <span>{timeAgo(mod.id)}</span>
         </div>
 
-        {mod.zipFile && (
+        {primaryPkg && (
           <p className="font-mono-tabular mb-2.5 flex items-center gap-1.5 truncate text-xs text-emerald-400">
             <PackageIcon className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">
-              {mod.zipFile.originalName} ({packageExt === '.lua' ? `${mod.zipFile.entryCount} lines` : `${mod.zipFile.entryCount} files`})
+              {hasDualApkXapk
+                ? `${apk!.originalName} + ${xapk!.originalName}`
+                : `${primaryPkg.originalName} (${
+                    packageExt === '.lua'
+                      ? `${primaryPkg.entryCount} lines`
+                      : `${primaryPkg.entryCount} files`
+                  })`}
             </span>
           </p>
         )}
@@ -230,7 +245,13 @@ export function ModCard({
             className="flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-2 text-xs font-bold text-white transition duration-150 hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>{packageExt ? `Download ${packageExt}` : 'Download'}</span>
+            <span>
+              {hasDualApkXapk
+                ? 'Download .apk / .xapk'
+                : packageExt
+                ? `Download ${packageExt}`
+                : 'Download'}
+            </span>
           </button>
 
           <button
