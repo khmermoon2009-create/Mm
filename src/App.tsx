@@ -43,8 +43,11 @@ import {
   detectCountryFromTimezone,
   ensureHttpsUrl,
   filterModsByCategory,
+  getModPackages,
   getPackageExtension,
   isSafeHttpUrl,
+  modMatchesFormatFilter,
+  type PackageExtension,
 } from './utils/modUtils';
 import {
   isLocalOfflinePackage,
@@ -306,7 +309,7 @@ export default function App() {
 
   const [activeCategory, setActiveCategory] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [formatFilter, setFormatFilter] = useState<'all' | '.zip' | '.apk' | '.lua'>('all');
+  const [formatFilter, setFormatFilter] = useState<'all' | '.zip' | '.apk' | '.xapk' | '.lua'>('all');
   const [sortBy, setSortBy] = useState<'newest' | 'downloads' | 'ratings'>('newest');
   const [selectedMod, setSelectedMod] = useState<ModItem | null>(null);
   const [pendingDownloadMod, setPendingDownloadMod] = useState<ModItem | null>(null);
@@ -683,15 +686,19 @@ export default function App() {
   function triggerBrowserFileSave(
     urlOrModId: string | number,
     filename: string,
-    versionTag?: number | string
+    versionTag?: number | string,
+    formatExt?: PackageExtension | null
   ) {
     const versionSuffix =
       typeof versionTag === 'number' || typeof versionTag === 'string'
         ? `&v=${encodeURIComponent(String(versionTag))}`
         : '';
+    const formatSuffix = formatExt
+      ? `&format=${encodeURIComponent(formatExt.replace(/^\./, ''))}`
+      : '';
     const rawUrl =
       typeof urlOrModId === 'number'
-        ? `/api/mods/${urlOrModId}/download?direct=1${versionSuffix}`
+        ? `/api/mods/${urlOrModId}/download?direct=1${formatSuffix}${versionSuffix}`
         : ensureHttpsUrl(urlOrModId);
     const directUrl =
       rawUrl.startsWith('/') && typeof window !== 'undefined'
@@ -740,7 +747,9 @@ export default function App() {
   }
 
   function warmModOnServer(mod: ModItem) {
-    if (!mod.zipFile || isLocalOfflinePackage(mod.zipFile.storedName)) return;
+    const { all } = getModPackages(mod);
+    const hasServerPackage = all.some((pkg) => !isLocalOfflinePackage(pkg.storedName));
+    if (!hasServerPackage) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     if (warmedModsRef.current.has(mod.id)) return;
     warmedModsRef.current.add(mod.id);
@@ -752,7 +761,8 @@ export default function App() {
       addToast('error', 'Downloads are temporarily disabled by Owner.');
       return;
     }
-    const isFilePackage = Boolean(mod.zipFile);
+    const { all } = getModPackages(mod);
+    const isFilePackage = all.length > 0;
     if (!isFilePackage && !isSafeHttpUrl(mod.downloadUrl)) {
       addToast('error', 'No valid package or download link is attached.');
       return;
@@ -761,7 +771,7 @@ export default function App() {
     setPendingDownloadMod(mod);
   }
 
-  async function handleDownload(mod: ModItem) {
+  async function handleDownload(mod: ModItem, preferredFormat?: PackageExtension | null) {
     if (settings && !settings.downloadsEnabled) {
       addToast('error', 'Downloads are temporarily disabled by Owner.');
       return;
@@ -769,15 +779,22 @@ export default function App() {
 
     revokeActiveDownloadBlobUrl();
 
-    const isFilePackage = Boolean(mod.zipFile);
-    const targetFilename = mod.zipFile?.originalName || `${mod.title}.zip`;
+    const { all, primary, extra } = getModPackages(mod);
+    const selectedPkg =
+      (preferredFormat
+        ? all.find((p) => getPackageExtension(p.originalName) === preferredFormat)
+        : null) ||
+      primary ||
+      extra;
+    const isFilePackage = Boolean(selectedPkg);
+    const targetFilename = selectedPkg?.originalName || `${mod.title}.zip`;
 
     if (!isFilePackage && !isSafeHttpUrl(mod.downloadUrl)) {
       addToast('error', 'No valid package or download link is attached.');
       return;
     }
 
-    const isLocalPackage = isLocalOfflinePackage(mod.zipFile?.storedName);
+    const isLocalPackage = isLocalOfflinePackage(selectedPkg?.storedName);
 
     try {
       // Track download stat asynchronously in parallel so transfer starts immediately
@@ -805,9 +822,9 @@ export default function App() {
         })
         .catch(() => {});
 
-      if (isFilePackage && mod.zipFile) {
+      if (isFilePackage && selectedPkg) {
         if (isLocalPackage) {
-          const localBlob = await loadLocalPackageBlob(mod.zipFile.storedName);
+          const localBlob = await loadLocalPackageBlob(selectedPkg.storedName);
           if (!localBlob) {
             addToast('error', 'Local offline file was removed from device storage.');
             return;
@@ -820,7 +837,12 @@ export default function App() {
         }
 
         // Direct native Google Chrome download for server packages
-        triggerBrowserFileSave(mod.id, targetFilename, mod.zipFile.uploadedAt);
+        triggerBrowserFileSave(
+          mod.id,
+          targetFilename,
+          selectedPkg.uploadedAt,
+          preferredFormat || getPackageExtension(selectedPkg.originalName)
+        );
         addToast('download', `Downloading ${targetFilename}...`);
         return;
       }
@@ -915,11 +937,8 @@ export default function App() {
     const query = searchQuery.trim().toLowerCase();
 
     const matched = byCategory.filter((mod) => {
-      if (formatFilter !== 'all') {
-        const matchesFormat = mod.zipFile
-          ? getPackageExtension(mod.zipFile.originalName) === formatFilter
-          : (mod.downloadUrl || '').toLowerCase().includes(formatFilter);
-        if (!matchesFormat) return false;
+      if (!modMatchesFormatFilter(mod, formatFilter)) {
+        return false;
       }
 
       if (query) {
@@ -929,6 +948,7 @@ export default function App() {
           mod.author,
           mod.desc,
           mod.zipFile?.originalName || '',
+          mod.extraZipFile?.originalName || '',
         ]
           .join(' ')
           .toLowerCase();
@@ -1206,7 +1226,7 @@ export default function App() {
             title={settings?.loaderTitle || 'Welcome to LMOD-FREE'}
             subtitle={
               settings?.loaderSubtitle ||
-              'Your DarkRed Terminal destination for verified .zip, .apk & .lua game mods'
+              'Your DarkRed Terminal destination for verified .zip, .apk, .xapk & .lua game mods'
             }
             image={settings?.loaderImage}
             onSkip={() => setShowLoader(false)}
@@ -1232,7 +1252,7 @@ export default function App() {
               heroTitle={settings?.heroTitle || 'Download The Best Game Mods Instantly'}
               heroSubtitle={
                 settings?.heroSubtitle ||
-                'Discover, download, and manage verified .zip, .apk & .lua game mod packages.'
+                'Discover, download, and manage verified .zip, .apk, .xapk & .lua game mod packages.'
               }
               modsCount={mods.length}
               downloadsCount={stats.global_downloads}
@@ -1343,7 +1363,7 @@ export default function App() {
                     aria-label="Filter by package format"
                     className="flex h-10 items-center rounded-lg border border-[var(--border)] bg-[var(--card-bg)] p-1"
                   >
-                    {(['all', '.zip', '.apk', '.lua'] as const).map((fmt) => {
+                    {(['all', '.zip', '.apk', '.xapk', '.lua'] as const).map((fmt) => {
                       const active = formatFilter === fmt;
                       return (
                         <button
@@ -1484,9 +1504,9 @@ export default function App() {
           <DownloadConfirmModal
             mod={pendingDownloadMod}
             onCancel={() => setPendingDownloadMod(null)}
-            onConfirm={(mod) => {
+            onConfirm={(mod, selectedFormat) => {
               setPendingDownloadMod(null);
-              void handleDownload(mod);
+              void handleDownload(mod, selectedFormat);
             }}
           />
 
@@ -1500,7 +1520,7 @@ export default function App() {
             open={safetyOpen}
             safePromise={
               settings?.safePromise ||
-              'Every mod and .zip / .apk / .lua package on LMOD-FREE is checked before going online.'
+              'Every mod and .zip / .apk / .xapk / .lua package on LMOD-FREE is checked before going online.'
             }
             safeRules={
               settings?.safeRules ||
