@@ -382,6 +382,34 @@ export function isSafeHttpUrl(rawUrl: string): boolean {
   }
 }
 
+export function ensureHttpsUrl(rawUrl: string, currentProtocol?: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  const activeProto =
+    currentProtocol ??
+    (typeof window !== 'undefined' ? window.location.protocol : '');
+  if (activeProto !== 'https:') return trimmed;
+  if (!trimmed.toLowerCase().startsWith('http://')) return trimmed;
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    const isPrivateOrLocal =
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '[::1]' ||
+      host.startsWith('192.168.') ||
+      host.startsWith('10.');
+    if (!isPrivateOrLocal) {
+      parsed.protocol = 'https:';
+      return parsed.toString();
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return trimmed;
+}
+
 export function isValidDownloadTarget(downloadUrl: string, hasZipFile: boolean): boolean {
   if (hasZipFile) return true;
   if (!downloadUrl) return false;

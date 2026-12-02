@@ -9,6 +9,7 @@ import {
   isZipMagicBytes,
   inspectZipCentralDirectory,
   sanitizeZipFilename,
+  ensureHttpsUrl,
   isSafeHttpUrl,
   getYouTubeId,
   timeAgo,
@@ -388,6 +389,19 @@ test('recordOfflineModAction increments downloads, loves, and ratings for local 
     assert.equal(afterResetDl.global_downloads, 0);
     assert.equal(afterResetDl.global_loves, 1);
     assert.equal(afterResetDl.global_ratings, 1);
+
+    assert.equal(
+      ensureHttpsUrl('http://cdn.example.com/mod.apk', 'https:'),
+      'https://cdn.example.com/mod.apk'
+    );
+    assert.equal(
+      ensureHttpsUrl('http://localhost:3000/api/mods/1/download', 'https:'),
+      'http://localhost:3000/api/mods/1/download'
+    );
+    assert.equal(
+      ensureHttpsUrl('https://cdn.example.com/mod.apk', 'http:'),
+      'https://cdn.example.com/mod.apk'
+    );
   } finally {
     if (originalLocalStorage === undefined) {
       delete (globalThis as { localStorage?: Storage }).localStorage;
