@@ -641,29 +641,48 @@ export async function uploadZipWithProgress(
   };
 
   try {
-    // Fast path (<= 16 MB): instant single raw binary stream with 0ms pre-hash delay
+    // Fast path (<= 16 MB): instant single raw binary stream with automatic transient retry
     if (plan.mode === 'raw') {
       emitProgress(0, 0, 'uploading');
-      const res = await sendRawChunkXhr(
-        '/api/upload-zip/raw',
-        token,
-        file,
-        {
-          'X-File-Name': encodeURIComponent(file.name),
-        },
-        (loaded) => updateThroughput(loaded, 'uploading', loaded >= totalBytes),
-        registerXhr,
-        signal
-      );
+      let lastRes: { status: number; text: string } | null = null;
+      let lastErr: unknown = null;
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (signal?.aborted) throw new Error('ABORTED');
+        try {
+          lastRes = await sendRawChunkXhr(
+            '/api/upload-zip/raw',
+            token,
+            file,
+            {
+              'X-File-Name': encodeURIComponent(file.name),
+            },
+            (loaded) => updateThroughput(loaded, 'uploading', loaded >= totalBytes),
+            registerXhr,
+            signal
+          );
+          if (lastRes.status < 500 && lastRes.status !== 429) {
+            break;
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message === 'ABORTED') throw err;
+          lastErr = err;
+        }
+        await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+      }
+
+      if (!lastRes) {
+        throw lastErr instanceof Error ? lastErr : new Error('NETWORK_ERROR');
+      }
 
       let parsed: { ok?: boolean; zipFile?: ZipPackageMeta; error?: string } = {};
       try {
-        parsed = JSON.parse(res.text);
+        parsed = JSON.parse(lastRes.text);
       } catch {
         return { ok: false, error: 'Unexpected server response during package upload' };
       }
 
-      if (res.status >= 200 && res.status < 300 && parsed.ok && parsed.zipFile) {
+      if (lastRes.status >= 200 && lastRes.status < 300 && parsed.ok && parsed.zipFile) {
         onProgress({
           percent: 100,
           loadedBytes: totalBytes,
@@ -1106,6 +1125,56 @@ export async function downloadModFileWithProgress(
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Network error during download.',
+    };
+  }
+}
+
+export async function preflightModDownload(
+  modId: number
+): Promise<{ ok: boolean; error?: string }> {
+  const url = `/api/mods/${modId}/download?direct=1`;
+  try {
+    const headRes = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+    if (headRes.ok) {
+      return { ok: true };
+    }
+    const ctrl = new AbortController();
+    const errRes = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
+    if (errRes.ok) {
+      ctrl.abort();
+      return { ok: true };
+    }
+    const errData = (await errRes.json().catch(() => ({}))) as { error?: string };
+    return {
+      ok: false,
+      error: errData.error || `Package unavailable on server (${errRes.status}).`,
+    };
+  } catch {
+    return {
+      ok: false,
+      error: 'Unable to connect to the server. Please check your internet connection.',
+    };
+  }
+}
+
+export async function downloadModBlobFromServer(
+  modId: number
+): Promise<{ ok: boolean; blob?: Blob; error?: string }> {
+  try {
+    const res = await fetch(`/api/mods/${modId}/download?direct=1`, { cache: 'no-store' });
+    if (!res.ok) {
+      const errData = (await res.json().catch(() => ({}))) as { error?: string };
+      return {
+        ok: false,
+        error: errData.error || `Failed to download package (${res.status}).`,
+      };
+    }
+    const blob = await res.blob();
+    return { ok: true, blob };
+  } catch {
+    return {
+      ok: false,
+      error: 'Network error while downloading file over the internet.',
     };
   }
 }
