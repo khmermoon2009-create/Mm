@@ -17,7 +17,7 @@ import {
   Youtube,
 } from 'lucide-react';
 import type { ModItem, ModStatsEntry } from '../types/mod';
-import { getPackageExtension, getYouTubeId } from '../utils/modUtils';
+import { getModPackageExtension, getYouTubeId } from '../utils/modUtils';
 
 interface ModDetailModalProps {
   mod: ModItem | null;
@@ -62,7 +62,7 @@ export function ModDetailModal({
       : [];
   const youtubeId = getYouTubeId(mod.youtubeUrl);
   const currentImg = images.length > 0 ? images[imgIndex % images.length] : '';
-  const packageExt = mod.zipFile ? getPackageExtension(mod.zipFile.originalName) : null;
+  const packageExt = getModPackageExtension(mod);
   const PackageIcon =
     packageExt === '.apk' ? Smartphone : packageExt === '.lua' ? FileCode2 : FileArchive;
 

@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ModItem } from '../types/mod';
-import { getPackageExtension } from '../utils/modUtils';
+import { getModDownloadFilename, getModPackageExtension } from '../utils/modUtils';
 
 interface DownloadConfirmModalProps {
   mod: ModItem | null;
@@ -56,10 +56,10 @@ export function DownloadConfirmModal({
 
   if (!mod) return null;
 
-  const packageExt = mod.zipFile ? getPackageExtension(mod.zipFile.originalName) : null;
+  const packageExt = getModPackageExtension(mod);
   const PackageIcon =
     packageExt === '.apk' ? Smartphone : packageExt === '.lua' ? FileCode2 : FileArchive;
-  const targetName = mod.zipFile?.originalName || `${mod.title}.zip`;
+  const targetName = mod.zipFile?.originalName || getModDownloadFilename(mod);
 
   return (
     <div

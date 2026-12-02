@@ -41,7 +41,7 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
   const abortRef = useRef<AbortController | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [localOnly, setLocalOnly] = useState<boolean>(true);
+  const [localOnly, setLocalOnly] = useState<boolean>(false);
   const [activeFileName, setActiveFileName] = useState('');
   const [progressInfo, setProgressInfo] = useState<ZipUploadProgress>({
     percent: 0,
@@ -161,12 +161,9 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
       return;
     }
 
-    // Automatic no-internet fallback when network is unreachable
-    if (
-      (!res.ok || !res.zipFile) &&
-      typeof res.error === 'string' &&
-      /network|fetch|offline|unreachable/i.test(res.error)
-    ) {
+    // Automatic no-internet fallback ONLY when device is actually offline
+    const isDeviceOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if ((!res.ok || !res.zipFile) && isDeviceOffline) {
       await saveLocallyWithoutInternet(file);
       setUploading(false);
       return;
@@ -175,7 +172,7 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
     setUploading(false);
 
     if (!res.ok || !res.zipFile) {
-      setError(res.error || 'Failed to upload package file.');
+      setError(res.error || 'Failed to upload package file to server.');
       return;
     }
 
@@ -211,7 +208,7 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
             <HardDrive className="h-3.5 w-3.5 text-[var(--primary)]" />
           )}
           <span className="font-medium text-[var(--text-main)]">
-            {localOnly ? 'Local Offline Mode (0 KB Internet)' : 'Server Upload (Auto Offline Fallback)'}
+            {localOnly ? 'Local Offline Only (This Device)' : 'Online Server Upload (Use Internet)'}
           </span>
         </div>
 
@@ -221,12 +218,12 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
           disabled={uploading}
           className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
             localOnly
-              ? 'border-emerald-500/50 bg-emerald-950/40 text-emerald-300'
-              : 'border-[var(--border-strong)] bg-[var(--surface-elevated)] text-[var(--text-muted)] hover:border-[var(--primary)] hover:text-[var(--text-main)]'
+              ? 'border-amber-500/50 bg-amber-950/40 text-amber-300'
+              : 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300 hover:border-[var(--primary)]'
           }`}
         >
           <WifiOff className="h-3 w-3" />
-          <span>{localOnly ? 'No Internet: ON' : 'Use No Internet'}</span>
+          <span>{localOnly ? 'Offline Only: ON' : 'Use Internet: ON'}</span>
         </button>
       </div>
 
@@ -386,8 +383,8 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
               <p className="text-sm font-semibold">Drop a .zip, .apk, or .lua file here</p>
               <p className="mt-1 text-xs text-[var(--text-muted)]">
                 {localOnly
-                  ? 'Instant offline device storage · 0 KB internet used · Up to 1 GB'
-                  : 'Turbo stream or offline local attach · Verified .zip, .apk & .lua up to 1 GB'}
+                  ? 'Offline device storage only (not visible to internet visitors) · Up to 1 GB'
+                  : 'Online server upload via internet · Verified .zip, .apk & .lua up to 1 GB'}
               </p>
 
               <button

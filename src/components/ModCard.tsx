@@ -15,7 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { ModItem, ModStatsEntry } from '../types/mod';
-import { getPackageExtension, getYouTubeId, timeAgo } from '../utils/modUtils';
+import { getModPackageExtension, getYouTubeId, timeAgo } from '../utils/modUtils';
 
 interface ModCardProps {
   mod: ModItem;
@@ -69,7 +69,7 @@ export function ModCard({
   }, [autoSlideEnabled, images.length, playingVideo]);
 
   const currentImg = images[imgIndex];
-  const packageExt = mod.zipFile ? getPackageExtension(mod.zipFile.originalName) : null;
+  const packageExt = getModPackageExtension(mod);
   const PackageIcon =
     packageExt === '.apk' ? Smartphone : packageExt === '.lua' ? FileCode2 : FileArchive;
 
