@@ -25,6 +25,7 @@ export interface ModItem {
   badge?: ModBadge;
   features: string[];
   youtubeUrl?: string;
+  videoUrl?: string;
   downloadUrl: string;
   zipFile?: ZipPackageMeta | null;
 }
@@ -103,12 +104,17 @@ export interface UserDevice {
   online: boolean;
   isBlocked: boolean;
   lastSeen: number;
+  isOwner?: boolean;
 }
 
 export interface TerminalStatusResponse {
   onlineCount: number;
   totalDevices: number;
   dbBackend: 'mongodb' | 'local';
+  mongoConfigured?: boolean;
+  persistentStorage?: boolean;
+  lastMongoError?: string | null;
+  lastMongoSyncAt?: number | null;
   uptimeSec: number;
   visits: number;
   downloads: number;
@@ -123,6 +129,18 @@ export interface TerminalStatusResponse {
     lastSeen: number;
   }>;
   logs: ActivityLogItem[];
+}
+
+export interface HealthStatusResponse {
+  ok: boolean;
+  service: string;
+  db: 'mongodb' | 'local';
+  mongoConfigured: boolean;
+  persistentStorage: boolean;
+  dataDir: string;
+  lastMongoError: string | null;
+  lastMongoSyncAt: number | null;
+  uptimeSec: number;
 }
 
 export interface HardwareInfo {
