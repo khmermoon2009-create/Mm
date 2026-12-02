@@ -3,10 +3,14 @@ import {
   AlertCircle,
   CheckCircle2,
   FileArchive,
+  FileCode2,
   Gauge,
+  HardDrive,
   ShieldCheck,
+  Smartphone,
   Trash2,
   UploadCloud,
+  WifiOff,
   X,
 } from 'lucide-react';
 import type { ZipPackageMeta } from '../types/mod';
@@ -17,8 +21,14 @@ import {
   formatEta,
   formatFileSize,
   formatUploadSpeed,
+  getPackageExtension,
   isZipMagicBytes,
 } from '../utils/modUtils';
+import {
+  deleteLocalPackageBlob,
+  isLocalOfflinePackage,
+  saveLocalPackageBlob,
+} from '../utils/offlineStore';
 
 interface ZipUploaderProps {
   token: string;
@@ -31,6 +41,7 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
   const abortRef = useRef<AbortController | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [localOnly, setLocalOnly] = useState<boolean>(true);
   const [activeFileName, setActiveFileName] = useState('');
   const [progressInfo, setProgressInfo] = useState<ZipUploadProgress>({
     percent: 0,
@@ -42,39 +53,73 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
   });
   const [error, setError] = useState<string | null>(null);
 
+  async function saveLocallyWithoutInternet(file: File): Promise<boolean> {
+    try {
+      const start = performance.now();
+      const meta = await saveLocalPackageBlob(file, (pct) => {
+        const elapsed = Math.max(0.01, (performance.now() - start) / 1000);
+        const loaded = Math.round((file.size * pct) / 100);
+        setProgressInfo({
+          percent: pct,
+          loadedBytes: loaded,
+          totalBytes: file.size,
+          speedBps: loaded / elapsed,
+          etaSec: 0,
+          stage: pct >= 95 ? 'finalizing' : 'uploading',
+        });
+      });
+      onChange(meta);
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to store file on device.');
+      return false;
+    }
+  }
+
   async function handleFile(file: File) {
     setError(null);
 
-    if (!file.name.toLowerCase().endsWith('.zip')) {
-      setError('Please select a valid .zip archive file.');
+    const lowerName = file.name.toLowerCase();
+    const isZip = lowerName.endsWith('.zip');
+    const isApk = lowerName.endsWith('.apk');
+    const isLua = lowerName.endsWith('.lua');
+
+    if (!isZip && !isApk && !isLua) {
+      setError('Please select a valid .zip, .apk, or .lua file.');
       return;
     }
 
     if (file.size > MAX_ZIP_UPLOAD_BYTES) {
-      setError('Archive exceeds the 1 GB maximum file size.');
+      setError('File exceeds the 1 GB maximum file size.');
       return;
     }
 
-    if (file.size < 22) {
-      setError('File is too small to be a valid .zip archive.');
+    const minBytes = isLua ? 1 : 22;
+    if (file.size < minBytes) {
+      setError(isLua ? 'Lua script file is empty.' : 'Package file is too small or corrupted.');
       return;
     }
 
-    try {
-      const headerBuffer = await file.slice(0, 4).arrayBuffer();
-      const headerBytes = new Uint8Array(headerBuffer);
-      if (!isZipMagicBytes(headerBytes)) {
-        setError('Invalid file header. Only genuine .zip archives are accepted.');
+    if (isZip || isApk) {
+      try {
+        const headerBuffer = await file.slice(0, 4).arrayBuffer();
+        const headerBytes = new Uint8Array(headerBuffer);
+        if (!isZipMagicBytes(headerBytes)) {
+          setError(
+            isApk
+              ? 'Invalid file header. Only genuine .apk packages are accepted.'
+              : 'Invalid file header. Only genuine .zip archives are accepted.'
+          );
+          return;
+        }
+      } catch {
+        setError('Could not read the selected file.');
         return;
       }
-    } catch {
-      setError('Could not read the selected file.');
-      return;
     }
 
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
+    const useOfflineMode =
+      localOnly || (typeof navigator !== 'undefined' && navigator.onLine === false);
 
     setActiveFileName(file.name);
     setUploading(true);
@@ -84,8 +129,18 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
       totalBytes: file.size,
       speedBps: 0,
       etaSec: 0,
-      stage: 'hashing',
+      stage: 'uploading',
     });
+
+    if (useOfflineMode) {
+      await saveLocallyWithoutInternet(file);
+      setUploading(false);
+      return;
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     const res = await uploadZipWithProgress(
       token,
@@ -99,15 +154,28 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
     if (abortRef.current === controller) {
       abortRef.current = null;
     }
-    setUploading(false);
 
     if (res.aborted) {
+      setUploading(false);
       setError('Upload cancelled.');
       return;
     }
 
+    // Automatic no-internet fallback when network is unreachable
+    if (
+      (!res.ok || !res.zipFile) &&
+      typeof res.error === 'string' &&
+      /network|fetch|offline|unreachable/i.test(res.error)
+    ) {
+      await saveLocallyWithoutInternet(file);
+      setUploading(false);
+      return;
+    }
+
+    setUploading(false);
+
     if (!res.ok || !res.zipFile) {
-      setError(res.error || 'Failed to upload .zip file.');
+      setError(res.error || 'Failed to upload package file.');
       return;
     }
 
@@ -118,20 +186,55 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
     abortRef.current?.abort();
   }
 
+  const activeExt = getPackageExtension(activeFileName || value?.originalName);
   const stageLabel =
     progressInfo.stage === 'hashing'
       ? 'Verifying SHA-256 & header...'
       : progressInfo.stage === 'finalizing'
-      ? 'Finalizing .zip archive...'
+      ? `Finalizing ${activeExt} package...`
+      : localOnly || (typeof navigator !== 'undefined' && !navigator.onLine)
+      ? 'Saving locally (No Internet)...'
       : 'Turbo binary upload...';
+
+  const uploadedExt = getPackageExtension(value?.originalName);
+  const UploadedIcon =
+    uploadedExt === '.apk' ? Smartphone : uploadedExt === '.lua' ? FileCode2 : FileArchive;
+  const isStoredOffline = isLocalOfflinePackage(value?.storedName);
 
   return (
     <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-color)] px-3 py-2">
+        <div className="flex items-center gap-2 text-xs">
+          {localOnly ? (
+            <WifiOff className="h-3.5 w-3.5 text-emerald-400" />
+          ) : (
+            <HardDrive className="h-3.5 w-3.5 text-[var(--primary)]" />
+          )}
+          <span className="font-medium text-[var(--text-main)]">
+            {localOnly ? 'Local Offline Mode (0 KB Internet)' : 'Server Upload (Auto Offline Fallback)'}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setLocalOnly((v) => !v)}
+          disabled={uploading}
+          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
+            localOnly
+              ? 'border-emerald-500/50 bg-emerald-950/40 text-emerald-300'
+              : 'border-[var(--border-strong)] bg-[var(--surface-elevated)] text-[var(--text-muted)] hover:border-[var(--primary)] hover:text-[var(--text-main)]'
+          }`}
+        >
+          <WifiOff className="h-3 w-3" />
+          <span>{localOnly ? 'No Internet: ON' : 'Use No Internet'}</span>
+        </button>
+      </div>
+
       <input
         ref={inputRef}
         type="file"
-        accept=".zip,application/zip,application/x-zip-compressed"
-        aria-label="Upload .zip file"
+        accept=".zip,.apk,.lua,application/zip,application/vnd.android.package-archive,text/plain,text/x-lua"
+        aria-label="Upload .zip, .apk, or .lua package file"
         data-testid="zip-file-input"
         className="hidden"
         onChange={(e) => {
@@ -149,7 +252,7 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
           <div className="flex items-start justify-between gap-3">
             <div className="flex min-w-0 items-start gap-3">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/15 text-emerald-400">
-                <FileArchive className="h-5 w-5" />
+                <UploadedIcon className="h-5 w-5" />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
@@ -160,7 +263,10 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
                 </div>
                 <p className="font-mono-tabular mt-0.5 text-xs text-[var(--text-muted)]">
                   {value.sizeFormatted} ({value.sizeBytes.toLocaleString()} bytes) ·{' '}
-                  {value.entryCount} {value.entryCount === 1 ? 'file' : 'files'} inside archive
+                  {uploadedExt === '.lua'
+                    ? `${value.entryCount} ${value.entryCount === 1 ? 'line' : 'lines'} in script`
+                    : `${value.entryCount} ${value.entryCount === 1 ? 'file' : 'files'} inside ${uploadedExt}`}
+                  {isStoredOffline ? ' · Saved Locally (No Internet)' : ''}
                 </p>
                 {value.sha256 && (
                   <p className="font-mono-tabular mt-1 flex items-center gap-1.5 truncate text-[11px] text-emerald-400/90">
@@ -171,7 +277,9 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
                 {value.entriesPreview.length > 0 && (
                   <p className="font-mono-tabular mt-1 truncate text-[11px] text-[var(--text-muted)]">
                     {value.entriesPreview.slice(0, 4).join(' · ')}
-                    {value.entryCount > 4 ? ` · +${value.entryCount - 4} more` : ''}
+                    {value.entryCount > 4 && uploadedExt !== '.lua'
+                      ? ` · +${value.entryCount - 4} more`
+                      : ''}
                   </p>
                 )}
               </div>
@@ -188,8 +296,13 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
               </button>
               <button
                 type="button"
-                aria-label="Remove uploaded .zip"
-                onClick={() => onChange(null)}
+                aria-label={`Remove uploaded ${uploadedExt}`}
+                onClick={() => {
+                  if (isStoredOffline) {
+                    void deleteLocalPackageBlob(value.storedName);
+                  }
+                  onChange(null);
+                }}
                 disabled={uploading}
                 className="flex h-8 w-8 items-center justify-center rounded-lg border border-red-500/30 bg-red-500/10 text-red-400 transition hover:bg-red-600 hover:text-white cursor-pointer"
               >
@@ -221,15 +334,15 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
             <div className="mx-auto max-w-md space-y-3 text-left">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
-                  <Gauge className="h-4 w-4 shrink-0 animate-pulse text-[var(--primary)]" />
+                  <Gauge className="h-4 w-4 shrink-0 text-[var(--primary)]" />
                   <span className="truncate text-xs font-bold text-[var(--text-main)]">
-                    {activeFileName || 'archive.zip'}
+                    {activeFileName || 'package.zip'}
                   </span>
                 </div>
                 <button
                   type="button"
                   onClick={handleCancelUpload}
-                  aria-label="Cancel .zip upload"
+                  aria-label="Cancel upload"
                   className="inline-flex shrink-0 items-center gap-1 rounded-md border border-red-500/40 bg-red-950/40 px-2 py-1 text-[11px] font-semibold text-red-300 transition hover:bg-red-600 hover:text-white cursor-pointer"
                 >
                   <X className="h-3 w-3" />
@@ -242,11 +355,14 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
                 <span className="font-bold text-red-400">{progressInfo.percent}%</span>
               </div>
 
-              <progress
-                value={progressInfo.percent}
-                max={100}
-                className="block h-2.5 w-full overflow-hidden rounded-full border border-[var(--border)] bg-black/50 [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-gradient-to-r [&::-moz-progress-bar]:from-red-800 [&::-moz-progress-bar]:via-red-600 [&::-moz-progress-bar]:to-rose-400 [&::-webkit-progress-bar]:bg-black/50 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-gradient-to-r [&::-webkit-progress-value]:from-red-800 [&::-webkit-progress-value]:via-red-600 [&::-webkit-progress-value]:to-rose-400"
-              />
+              <div className="h-2.5 w-full overflow-hidden rounded-full border border-[var(--border)] bg-black/50">
+                <div
+                  className="h-full w-full origin-left rounded-full bg-gradient-to-r from-red-800 via-red-600 to-rose-400 transition-transform duration-150 ease-out"
+                  style={{
+                    transform: `scaleX(${Math.max(0.02, Math.min(1, progressInfo.percent / 100))})`,
+                  }}
+                />
+              </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 font-mono-tabular text-[11px] text-[var(--text-muted)]">
                 <span>
@@ -267,9 +383,11 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
           ) : (
             <>
               <UploadCloud className="mx-auto mb-2 h-8 w-8 text-[var(--primary)]" />
-              <p className="text-sm font-semibold">Drop a .zip file here</p>
+              <p className="text-sm font-semibold">Drop a .zip, .apk, or .lua file here</p>
               <p className="mt-1 text-xs text-[var(--text-muted)]">
-                High-speed turbo stream · Verified .zip archives up to 1 GB
+                {localOnly
+                  ? 'Instant offline device storage · 0 KB internet used · Up to 1 GB'
+                  : 'Turbo stream or offline local attach · Verified .zip, .apk & .lua up to 1 GB'}
               </p>
 
               <button
@@ -278,7 +396,7 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
                 className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 py-2 text-xs font-bold text-white transition hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap"
               >
                 <FileArchive className="h-3.5 w-3.5" />
-                Choose .zip File
+                Choose .zip / .apk / .lua
               </button>
             </>
           )}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   Box,
@@ -41,7 +41,7 @@ import {
   saveModApi,
   saveSettingsApi,
 } from '../services/api';
-import { deriveModTitleFromZipName, getFlagEmoji, validateModInput } from '../utils/modUtils';
+import { deriveModTitleFromZipName, getFlagEmoji, isOwnerDevice, validateModInput } from '../utils/modUtils';
 import { AnimatedNumber } from './AnimatedNumber';
 import { RealOnlineTerminal } from './RealOnlineTerminal';
 import { ZipUploader } from './ZipUploader';
@@ -142,16 +142,19 @@ export function AdminDashboard({
   const [pendingDeleteMod, setPendingDeleteMod] = useState<ModItem | null>(null);
 
   async function refreshAll() {
-    try {
-      const [s, m, cfg] = await Promise.all([fetchStats(), fetchMods(), fetchSettings()]);
-      setStats(s);
-      setMods(m);
+    const [sRes, mRes, cfgRes] = await Promise.allSettled([
+      fetchStats(),
+      fetchMods(),
+      fetchSettings(),
+    ]);
+    if (sRes.status === 'fulfilled') setStats(sRes.value);
+    if (mRes.status === 'fulfilled') setMods(mRes.value);
+    if (cfgRes.status === 'fulfilled') {
+      const cfg = cfgRes.value;
       setSettings(cfg);
       if (!category && cfg.categories.length > 0) {
         setCategory(cfg.categories[0].id);
       }
-    } catch {
-      // ignore transient poll error
     }
   }
 
@@ -340,16 +343,33 @@ export function AdminDashboard({
     }
   }
 
-  const filteredUsers = users.filter((u) => {
+  const filteredUsers = useMemo(() => {
     const q = userSearch.toLowerCase();
-    return (
-      !q ||
-      u.name.toLowerCase().includes(q) ||
-      u.device.toLowerCase().includes(q) ||
-      u.country.toLowerCase().includes(q) ||
-      u.deviceId.toLowerCase().includes(q)
-    );
-  });
+    const list = users.filter((u) => {
+      return (
+        !q ||
+        u.name.toLowerCase().includes(q) ||
+        u.device.toLowerCase().includes(q) ||
+        u.country.toLowerCase().includes(q) ||
+        u.deviceId.toLowerCase().includes(q)
+      );
+    });
+
+    return list
+      .map((u) => {
+        const isOwner = isOwnerDevice(u);
+        return {
+          ...u,
+          displayName: isOwner ? 'Owner' : u.name,
+          isOwner,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isOwner && !b.isOwner) return -1;
+        if (!a.isOwner && b.isOwner) return 1;
+        return 0;
+      });
+  }, [users, userSearch]);
 
   return (
     <div className="terminal-grid-bg min-h-screen bg-[var(--bg-color)] px-4 py-6 text-[var(--text-main)]">
@@ -610,7 +630,7 @@ export function AdminDashboard({
         >
           <h2 className="font-display mb-4 flex items-center gap-2 text-lg font-bold">
             <PlusCircle className="h-5 w-5 text-[var(--primary)]" />
-            {editId ? 'Edit Mod & .zip Package' : 'Add Mod & Upload .zip'}
+            {editId ? 'Edit Mod & Package (.zip / .apk / .lua)' : 'Add Mod & Upload (.zip / .apk / .lua)'}
           </h2>
 
           <form
@@ -722,7 +742,7 @@ export function AdminDashboard({
                     }`}
                   >
                     <FileArchive className="h-3.5 w-3.5" />
-                    Upload .zip File
+                    Upload .zip / .apk / .lua
                   </button>
                   <button
                     type="button"
@@ -809,15 +829,14 @@ export function AdminDashboard({
                 multiple
                 onChange={async (e) => {
                   const files = Array.from(e.target.files || []);
-                  for (const f of files) {
-                    try {
-                      const b64 = await compressImageToBase64(f);
-                      setImages((prev) => [...prev, b64]);
-                    } catch {
-                      // ignore invalid image
-                    }
-                  }
                   e.target.value = '';
+                  const compressed = await Promise.all(
+                    files.map((f) => compressImageToBase64(f).catch(() => null))
+                  );
+                  const valid = compressed.filter((b): b is string => Boolean(b));
+                  if (valid.length > 0) {
+                    setImages((prev) => [...prev, ...valid]);
+                  }
                 }}
                 className="w-full rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg-color)] p-3 text-xs text-[var(--text-muted)]"
               />
@@ -1041,37 +1060,59 @@ export function AdminDashboard({
                 No registered devices found.
               </p>
             ) : (
-              filteredUsers.map((u) => (
-                <div
-                  key={u.id}
-                  className="rounded-xl border border-[var(--border)] bg-[var(--card-bg)] p-4"
-                >
-                  <div className="mb-2 flex items-center justify-between">
-                    <strong className="text-sm">{u.name}</strong>
-                    <span
-                      className={`font-mono-tabular text-[11px] font-semibold uppercase ${
-                        u.isBlocked
-                          ? 'text-red-400'
-                          : u.online
-                          ? 'text-emerald-400'
-                          : 'text-[var(--text-muted)]'
-                      }`}
-                    >
-                      {u.isBlocked ? 'Blocked' : u.online ? 'Online' : 'Offline'}
-                    </span>
+              filteredUsers.map((u: UserDevice & { isOwner?: boolean; displayName?: string }) => {
+                const isOwner = u.isOwner;
+                const displayName = u.displayName || u.name;
+                return (
+                  <div
+                    key={u.id}
+                    className={`rounded-xl border p-4 ${
+                      isOwner
+                        ? 'border-red-500/60 bg-red-950/25 shadow-md shadow-red-950/30 ring-1 ring-red-500/30'
+                        : 'border-[var(--border)] bg-[var(--card-bg)]'
+                    }`}
+                  >
+                    <div className="mb-2 flex items-center justify-between">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isOwner && (
+                          <span className="flex h-5 w-5 items-center justify-center rounded bg-red-600/30 border border-red-500/50 text-red-400">
+                            <Crown className="h-3.5 w-3.5 shrink-0" />
+                          </span>
+                        )}
+                        <strong className="truncate text-sm font-bold text-[var(--text-main)]">
+                          {displayName}
+                        </strong>
+                        {isOwner && (
+                          <span className="font-mono-tabular rounded bg-red-600 px-2 py-0.5 text-[10px] font-extrabold text-white uppercase tracking-wider shadow-sm">
+                            OWNER
+                          </span>
+                        )}
+                      </div>
+                      <span
+                        className={`font-mono-tabular text-[11px] font-semibold uppercase ${
+                          u.isBlocked
+                            ? 'text-red-400'
+                            : u.online
+                            ? 'text-emerald-400'
+                            : 'text-[var(--text-muted)]'
+                        }`}
+                      >
+                        {u.isBlocked ? 'Blocked' : u.online ? 'Online' : 'Offline'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-[90px_1fr] gap-y-1 text-xs">
+                      <span className="text-[var(--text-muted)]">Country:</span>
+                      <span>
+                        {getFlagEmoji(u.country)} ({u.country})
+                      </span>
+                      <span className="text-[var(--text-muted)]">Device:</span>
+                      <span>{u.device}</span>
+                      <span className="text-[var(--text-muted)]">Version:</span>
+                      <span className="font-mono-tabular">{u.version}</span>
+                    </div>
                   </div>
-                  <div className="grid grid-cols-[90px_1fr] gap-y-1 text-xs">
-                    <span className="text-[var(--text-muted)]">Country:</span>
-                    <span>
-                      {getFlagEmoji(u.country)} ({u.country})
-                    </span>
-                    <span className="text-[var(--text-muted)]">Device:</span>
-                    <span>{u.device}</span>
-                    <span className="text-[var(--text-muted)]">Version:</span>
-                    <span className="font-mono-tabular">{u.version}</span>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>

@@ -4,16 +4,18 @@ import {
   ChevronRight,
   Download,
   FileArchive,
+  FileCode2,
   Heart,
-  Menu,
+  Info,
   Play,
   Share2,
+  Smartphone,
   Star,
   Terminal,
   X,
 } from 'lucide-react';
 import type { ModItem, ModStatsEntry } from '../types/mod';
-import { getYouTubeId, timeAgo } from '../utils/modUtils';
+import { getPackageExtension, getYouTubeId, timeAgo } from '../utils/modUtils';
 
 interface ModCardProps {
   mod: ModItem;
@@ -22,6 +24,7 @@ interface ModCardProps {
   hasRated: boolean;
   autoSlideEnabled: boolean;
   onDownload: (mod: ModItem) => void;
+  onWarmDownload?: (mod: ModItem) => void;
   onOpenDetails: (mod: ModItem) => void;
   onRate: (id: number) => void;
   onLove: (id: number) => void;
@@ -35,6 +38,7 @@ export function ModCard({
   hasRated,
   autoSlideEnabled,
   onDownload,
+  onWarmDownload,
   onOpenDetails,
   onRate,
   onLove,
@@ -65,13 +69,16 @@ export function ModCard({
   }, [autoSlideEnabled, images.length, playingVideo]);
 
   const currentImg = images[imgIndex];
+  const packageExt = mod.zipFile ? getPackageExtension(mod.zipFile.originalName) : null;
+  const PackageIcon =
+    packageExt === '.apk' ? Smartphone : packageExt === '.lua' ? FileCode2 : FileArchive;
 
   return (
     <article
       data-testid={`mod-card-${mod.id}`}
-      className="flex w-full flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card-bg)] transition duration-200 hover:-translate-y-0.5 hover:border-[var(--border-strong)]"
+      className="group flex w-full flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--card-bg)] transition duration-150 hover:-translate-y-0.5 hover:border-[var(--border-strong)]"
     >
-      <div className="relative aspect-[16/10] w-full overflow-hidden bg-gradient-to-br from-[#19080c] via-[#0d0406] to-[#070405]">
+      <div className="relative aspect-[16/10] w-full overflow-hidden bg-gradient-to-br from-[#19080c] via-[#0d0406] to-[#060304]">
         {playingVideo && youtubeId ? (
           <div className="relative h-full w-full bg-black">
             <iframe
@@ -98,7 +105,7 @@ export function ModCard({
                 alt={mod.title}
                 referrerPolicy="no-referrer"
                 onError={() => setImgFailed(true)}
-                className="h-full w-full object-cover transition-opacity duration-300"
+                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
               />
             ) : (
               <div className="flex h-full w-full flex-col items-center justify-center p-4 text-center">
@@ -109,11 +116,20 @@ export function ModCard({
               </div>
             )}
 
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-black/75 via-black/30 to-transparent" />
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 h-20 bg-gradient-to-t from-black/85 via-black/35 to-transparent" />
 
-            <span className="absolute top-2.5 left-2.5 z-10 rounded bg-black/75 px-2 py-0.5 text-[11px] font-semibold text-red-400 backdrop-blur-xs border border-red-500/30">
-              {mod.zipFile ? '.zip Package' : mod.badge || 'Featured'}
-            </span>
+            <div className="pointer-events-none absolute inset-x-3 bottom-2.5 z-10 flex items-center justify-between text-[11px] font-medium text-white/90">
+              <span className="font-mono-tabular truncate">
+                {packageExt
+                  ? `${packageExt.toUpperCase()} ${packageExt === '.lua' ? 'Script' : 'Package'}`
+                  : mod.badge || 'Release'}
+              </span>
+              {images.length > 1 && (
+                <span className="font-mono-tabular shrink-0 text-white/80">
+                  {imgIndex + 1}/{images.length}
+                </span>
+              )}
+            </div>
 
             {images.length > 1 && (
               <>
@@ -133,9 +149,6 @@ export function ModCard({
                 >
                   <ChevronRight className="h-4 w-4" />
                 </button>
-                <span className="font-mono-tabular pointer-events-none absolute right-2.5 bottom-2 z-10 text-[11px] font-semibold text-white">
-                  {imgIndex + 1}/{images.length}
-                </span>
               </>
             )}
 
@@ -155,9 +168,13 @@ export function ModCard({
 
       <div className="flex flex-1 flex-col p-4">
         <div className="mb-1 flex items-start justify-between gap-2">
-          <h3 className="font-display text-base font-bold leading-snug text-[var(--text-main)]">
+          <button
+            type="button"
+            onClick={() => onOpenDetails(mod)}
+            className="font-display text-left text-base font-bold leading-snug text-[var(--text-main)] transition-colors hover:text-[var(--accent-bright)] cursor-pointer"
+          >
             {mod.title}
-          </h3>
+          </button>
           <div className="font-mono-tabular flex shrink-0 items-center gap-2.5 text-xs font-semibold">
             <span className="flex items-center gap-1 text-amber-400">
               <Star className="h-3.5 w-3.5 fill-current" />
@@ -170,19 +187,21 @@ export function ModCard({
           </div>
         </div>
 
-        <div className="mb-2 flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-muted)]">
-          <span>by {mod.author || 'Loch'}</span>
-          <span aria-hidden="true">·</span>
+        <div className="mb-2.5 flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-muted)]">
           <span>{mod.game}</span>
+          <span aria-hidden="true">·</span>
+          <span>v{mod.version || '1.0'}</span>
+          <span aria-hidden="true">·</span>
+          <span>by {mod.author || 'Loch'}</span>
           <span aria-hidden="true">·</span>
           <span>{timeAgo(mod.id)}</span>
         </div>
 
         {mod.zipFile && (
-          <p className="font-mono-tabular mb-2 flex items-center gap-1.5 truncate text-xs text-emerald-400">
-            <FileArchive className="h-3.5 w-3.5 shrink-0" />
+          <p className="font-mono-tabular mb-2.5 flex items-center gap-1.5 truncate text-xs text-emerald-400">
+            <PackageIcon className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">
-              {mod.zipFile.originalName} ({mod.zipFile.entryCount} files)
+              {mod.zipFile.originalName} ({packageExt === '.lua' ? `${mod.zipFile.entryCount} lines` : `${mod.zipFile.entryCount} files`})
             </span>
           </p>
         )}
@@ -193,30 +212,33 @@ export function ModCard({
 
         <div className="font-mono-tabular mb-3.5 flex items-center justify-between border-t border-[var(--border)] pt-2.5 text-xs text-[var(--text-muted)]">
           <span>
-            <span data-testid={`mod-dl-count-${mod.id}`} className="text-[var(--text-main)]">
+            <span data-testid={`mod-dl-count-${mod.id}`} className="font-semibold text-[var(--text-main)]">
               {stats.downloads}
             </span>{' '}
             downloads
           </span>
-          <span>{mod.size || '15MB'}</span>
+          <span className="font-medium text-[var(--text-main)]">{mod.size || '15MB'}</span>
         </div>
 
         <div className="flex w-full gap-2">
           <button
             type="button"
+            onMouseEnter={() => onWarmDownload?.(mod)}
+            onTouchStart={() => onWarmDownload?.(mod)}
+            onFocus={() => onWarmDownload?.(mod)}
             onClick={() => onDownload(mod)}
-            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-2.5 text-xs font-bold text-white transition hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap"
+            className="flex min-h-10 flex-1 items-center justify-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-2 text-xs font-bold text-white transition duration-150 hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>{mod.zipFile ? 'Download .zip' : 'Download'}</span>
+            <span>{packageExt ? `Download ${packageExt}` : 'Download'}</span>
           </button>
 
           <button
             type="button"
             onClick={() => onOpenDetails(mod)}
-            className="flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-transparent px-3 py-2.5 text-xs font-semibold text-[var(--text-main)] transition hover:border-[var(--primary)] cursor-pointer whitespace-nowrap"
+            className="flex min-h-10 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-transparent px-3 py-2 text-xs font-semibold text-[var(--text-main)] transition duration-150 hover:border-[var(--primary)] cursor-pointer whitespace-nowrap"
           >
-            <Menu className="h-3.5 w-3.5" />
+            <Info className="h-3.5 w-3.5" />
             <span>Details</span>
           </button>
 
@@ -224,7 +246,7 @@ export function ModCard({
             type="button"
             aria-label={`Rate ${mod.title}`}
             onClick={() => onRate(mod.id)}
-            className={`relative flex w-10 items-center justify-center rounded-lg border transition cursor-pointer shrink-0 ${
+            className={`relative flex min-h-10 w-10 items-center justify-center rounded-lg border transition duration-150 cursor-pointer shrink-0 ${
               hasRated
                 ? 'border-amber-500/50 bg-amber-500/15 text-amber-400'
                 : 'border-[var(--border)] text-[var(--text-muted)] hover:border-amber-400 hover:text-amber-400'
@@ -237,7 +259,7 @@ export function ModCard({
             type="button"
             aria-label={`Love ${mod.title}`}
             onClick={() => onLove(mod.id)}
-            className={`relative flex w-10 items-center justify-center rounded-lg border transition cursor-pointer shrink-0 ${
+            className={`relative flex min-h-10 w-10 items-center justify-center rounded-lg border transition duration-150 cursor-pointer shrink-0 ${
               hasLoved
                 ? 'border-red-500/50 bg-red-500/15 text-red-400'
                 : 'border-[var(--border)] text-[var(--text-muted)] hover:border-red-500 hover:text-red-400'
@@ -250,7 +272,7 @@ export function ModCard({
             type="button"
             aria-label={`Share ${mod.title}`}
             onClick={() => onShare(mod)}
-            className="flex w-10 items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-muted)] transition hover:border-[var(--primary)] hover:text-[var(--text-main)] cursor-pointer shrink-0"
+            className="flex min-h-10 w-10 items-center justify-center rounded-lg border border-[var(--border)] text-[var(--text-muted)] transition duration-150 hover:border-[var(--primary)] hover:text-[var(--text-main)] cursor-pointer shrink-0"
           >
             <Share2 className="h-4 w-4" />
           </button>

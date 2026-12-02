@@ -1,13 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
   Check,
   Crown,
+  Database,
   Download,
   Edit3,
   Eye,
   FileArchive,
+  HardDrive,
   Link as LinkIcon,
   Loader2,
   LogOut,
@@ -24,12 +26,14 @@ import {
   Tag,
   Terminal,
   Trash2,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
 import type {
   CategoryItem,
   CommunityLink,
+  HealthStatusResponse,
   ModBadge,
   ModItem,
   SiteSettings,
@@ -39,12 +43,15 @@ import type {
 import {
   deleteModApi,
   deleteUserApi,
+  downloadOwnerBackupJson,
   downloadRenderBundleZip,
+  fetchHealthStatus,
   fetchMods,
   fetchSettings,
   fetchUsers,
   resetAllDataApi,
   resetStatApi,
+  restoreOwnerBackupJson,
   saveModApi,
   saveSettingsApi,
   toggleBlockUserApi,
@@ -52,6 +59,7 @@ import {
 import {
   deriveModTitleFromZipName,
   getFlagEmoji,
+  isOwnerDevice,
   isSafeHttpUrl,
   validateModInput,
 } from '../utils/modUtils';
@@ -123,7 +131,11 @@ export function OwnerDashboard({
 }: OwnerDashboardProps) {
   const [settings, setSettings] = useState<SiteSettings | null>(null);
   const [mods, setMods] = useState<ModItem[]>([]);
+  const [healthStatus, setHealthStatus] = useState<HealthStatusResponse | null>(null);
   const [exportingRenderZip, setExportingRenderZip] = useState(false);
+  const [exportingBackupJson, setExportingBackupJson] = useState(false);
+  const [restoringBackupJson, setRestoringBackupJson] = useState(false);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Registered Devices Overlay
   const [usersOpen, setUsersOpen] = useState(false);
@@ -188,10 +200,20 @@ export function OwnerDashboard({
   } | null>(null);
 
   async function refreshAll() {
-    try {
-      const [cfg, m] = await Promise.all([fetchSettings(), fetchMods()]);
+    const [cfgRes, mRes, healthRes] = await Promise.allSettled([
+      fetchSettings(),
+      fetchMods(),
+      fetchHealthStatus(),
+    ]);
+    if (healthRes.status === 'fulfilled') {
+      setHealthStatus(healthRes.value);
+    }
+    if (mRes.status === 'fulfilled') {
+      setMods(mRes.value);
+    }
+    if (cfgRes.status === 'fulfilled') {
+      const cfg = cfgRes.value;
       setSettings(cfg);
-      setMods(m);
       setLogoText(cfg.logoText || '');
       setHeroTitle(cfg.heroTitle || '');
       setHeroSubtitle(cfg.heroSubtitle || '');
@@ -204,7 +226,7 @@ export function OwnerDashboard({
       if (!modCategory && cfg.categories.length > 0) {
         setModCategory(cfg.categories[0].id);
       }
-    } catch {
+    } else if (mRes.status !== 'fulfilled') {
       onNotify('error', 'Failed to load Owner dashboard data.');
     }
   }
@@ -248,6 +270,53 @@ export function OwnerDashboard({
     } else {
       onNotify('error', res.error || 'Failed to export Render package.');
     }
+  }
+
+  async function handleExportBackupJson() {
+    setExportingBackupJson(true);
+    const res = await downloadOwnerBackupJson(token);
+    setExportingBackupJson(false);
+    if (res.ok) {
+      onNotify('success', 'Downloaded store JSON backup.');
+    } else {
+      onNotify('error', res.error || 'Failed to export JSON backup.');
+    }
+  }
+
+  function handleRestoreBackupFileSelected(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result || '{}'));
+        setConfirmAction({
+          title: 'Restore Store Backup',
+          message: `Restore store mods, visits, downloads, loves, ratings, and settings from "${file.name}"?`,
+          onConfirm: async () => {
+            setRestoringBackupJson(true);
+            const res = await restoreOwnerBackupJson(token, parsed);
+            setRestoringBackupJson(false);
+            if (res.ok) {
+              onNotify(
+                'success',
+                `Restored ${res.modsCount ?? 0} mods & ${res.visits ?? 0} visits.`
+              );
+              await refreshAll();
+              onModsChanged();
+            } else {
+              onNotify('error', res.error || 'Backup restore failed.');
+            }
+          },
+        });
+      } catch {
+        onNotify('error', 'Selected file is not valid JSON.');
+      }
+    };
+    reader.onerror = () => onNotify('error', 'Failed to read backup file.');
+    reader.readAsText(file);
   }
 
   async function handleSaveTexts() {
@@ -568,16 +637,33 @@ export function OwnerDashboard({
     });
   }
 
-  const filteredUsers = users.filter((u) => {
+  const filteredUsers = useMemo(() => {
     const q = userSearch.toLowerCase();
-    return (
-      !q ||
-      u.name.toLowerCase().includes(q) ||
-      u.device.toLowerCase().includes(q) ||
-      u.country.toLowerCase().includes(q) ||
-      u.deviceId.toLowerCase().includes(q)
-    );
-  });
+    const list = users.filter((u) => {
+      return (
+        !q ||
+        u.name.toLowerCase().includes(q) ||
+        u.device.toLowerCase().includes(q) ||
+        u.country.toLowerCase().includes(q) ||
+        u.deviceId.toLowerCase().includes(q)
+      );
+    });
+
+    return list
+      .map((u) => {
+        const isOwner = isOwnerDevice(u);
+        return {
+          ...u,
+          displayName: isOwner ? 'Owner' : u.name,
+          isOwner,
+        };
+      })
+      .sort((a, b) => {
+        if (a.isOwner && !b.isOwner) return -1;
+        if (!a.isOwner && b.isOwner) return 1;
+        return 0;
+      });
+  }, [users, userSearch]);
 
   return (
     <div className="terminal-grid-bg min-h-screen bg-[var(--bg-color)] px-4 py-6 text-[var(--text-main)]">
@@ -655,6 +741,98 @@ export function OwnerDashboard({
             titleLabel="OWNER // REAL ONLINE TERMINAL"
           />
         </div>
+
+        {/* RENDER PERSISTENCE & JSON BACKUP */}
+        <section className="mb-5 rounded-xl border border-[var(--border-strong)] bg-[var(--card-bg)] p-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="font-display flex items-center gap-2 text-lg font-bold">
+                <Database className="h-5 w-5 text-[var(--primary)]" />
+                Render Persistence &amp; Backup
+              </h2>
+              <p className="text-xs text-[var(--text-muted)]">
+                Monitor database durability across Render sleeps/restarts and export or restore your store snapshot.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleExportBackupJson}
+                disabled={exportingBackupJson}
+                className="flex min-h-9 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--text-main)] transition hover:border-[var(--primary)] disabled:opacity-60 cursor-pointer"
+              >
+                <Download className="h-3.5 w-3.5 text-red-400" />
+                <span>{exportingBackupJson ? 'Exporting...' : 'Export Backup (.json)'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => backupFileInputRef.current?.click()}
+                disabled={restoringBackupJson}
+                className="flex min-h-9 items-center gap-1.5 rounded-lg bg-[var(--primary)] px-3 py-1.5 text-xs font-bold text-white transition hover:bg-[var(--primary-hover)] disabled:opacity-60 cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>{restoringBackupJson ? 'Restoring...' : 'Restore Backup (.json)'}</span>
+              </button>
+              <input
+                ref={backupFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleRestoreBackupFileSelected}
+                className="hidden"
+              />
+            </div>
+          </div>
+
+          {healthStatus && (
+            <div
+              className={`rounded-xl border p-4 text-xs ${
+                healthStatus.persistentStorage
+                  ? 'border-emerald-500/40 bg-emerald-950/15'
+                  : 'border-amber-500/50 bg-amber-950/20'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <HardDrive
+                    className={`h-4 w-4 ${
+                      healthStatus.persistentStorage ? 'text-emerald-400' : 'text-amber-400'
+                    }`}
+                  />
+                  <span className="font-mono-tabular font-bold uppercase tracking-wider">
+                    {healthStatus.db === 'mongodb'
+                      ? 'MONGODB ATLAS // PERSISTENT'
+                      : healthStatus.persistentStorage
+                      ? 'PERSISTENT DISK // /VAR/DATA'
+                      : 'LOCAL EPHEMERAL DISK // VOLATILE'}
+                  </span>
+                </div>
+                <span className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
+                  DIR: {healthStatus.dataDir}
+                </span>
+              </div>
+
+              {!healthStatus.persistentStorage && (
+                <p className="mt-2 leading-relaxed text-amber-200/90">
+                  {healthStatus.mongoConfigured
+                    ? 'MONGODB_URI is set, but the connection is currently offline (retrying automatically in background). Local disk on Render Free resets when the container sleeps.'
+                    : 'Render Free wipes local disk after ~15 mins idle sleep or redeploy. Set MONGODB_URI in Render Environment Variables (or attach a Persistent Disk at /var/data) so Mods, Downloads, Visits, Ratings, and Loves never reset.'}
+                </p>
+              )}
+
+              {healthStatus.lastMongoError && (
+                <p className="font-mono-tabular mt-2 text-[11px] text-red-400">
+                  Last Mongo Sync Error: {healthStatus.lastMongoError}
+                </p>
+              )}
+
+              {healthStatus.lastMongoSyncAt && (
+                <p className="font-mono-tabular mt-1.5 text-[11px] text-emerald-300/80">
+                  Last Cloud Sync: {new Date(healthStatus.lastMongoSyncAt).toLocaleString()}
+                </p>
+              )}
+            </div>
+          )}
+        </section>
 
         {/* SECTION 1: SITE CONTROLS */}
         <section className="mb-5 rounded-xl border border-[var(--border-strong)] bg-[var(--card-bg)] p-5">
@@ -1255,7 +1433,7 @@ export function OwnerDashboard({
         >
           <h2 className="font-display mb-4 flex items-center gap-2 text-lg font-bold">
             <PlusCircle className="h-5 w-5 text-[var(--primary)]" />
-            {editModId ? 'Edit Mod & .zip Package' : 'Add Mod & Upload .zip'}
+            {editModId ? 'Edit Mod & Package (.zip / .apk / .lua)' : 'Add Mod & Upload (.zip / .apk / .lua)'}
           </h2>
 
           <form
@@ -1363,7 +1541,7 @@ export function OwnerDashboard({
                     }`}
                   >
                     <FileArchive className="h-3.5 w-3.5" />
-                    Upload .zip File
+                    Upload .zip / .apk / .lua
                   </button>
                   <button
                     type="button"
@@ -1442,15 +1620,14 @@ export function OwnerDashboard({
                 aria-label="Upload preview images"
                 onChange={async (e) => {
                   const files = Array.from(e.target.files || []);
-                  for (const f of files) {
-                    try {
-                      const b64 = await compressImageToBase64(f);
-                      setModImages((prev) => [...prev, b64]);
-                    } catch {
-                      // ignore invalid image
-                    }
-                  }
                   e.target.value = '';
+                  const compressed = await Promise.all(
+                    files.map((f) => compressImageToBase64(f).catch(() => null))
+                  );
+                  const valid = compressed.filter((b): b is string => Boolean(b));
+                  if (valid.length > 0) {
+                    setModImages((prev) => [...prev, ...valid]);
+                  }
                 }}
                 className="w-full rounded-lg border border-dashed border-[var(--border)] bg-[var(--bg-color)] p-3 text-xs text-[var(--text-muted)]"
               />
@@ -1739,85 +1916,109 @@ export function OwnerDashboard({
                 No registered devices found.
               </p>
             ) : (
-              filteredUsers.map((u) => (
-                <div
-                  key={u.id}
-                  className="flex items-center justify-between gap-4 rounded-xl border border-[var(--border)] bg-[var(--card-bg)] p-4"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="mb-2 flex items-center gap-3">
-                      <strong className="truncate text-sm">{u.name}</strong>
-                      <span
-                        className={`font-mono-tabular text-[11px] font-semibold uppercase ${
-                          u.isBlocked
-                            ? 'text-red-400'
-                            : u.online
-                            ? 'text-emerald-400'
-                            : 'text-[var(--text-muted)]'
-                        }`}
-                      >
-                        {u.isBlocked ? 'Blocked' : u.online ? 'Online' : 'Offline'}
-                      </span>
+              filteredUsers.map((u: UserDevice & { isOwner?: boolean; displayName?: string }) => {
+                const isOwner = u.isOwner;
+                const displayName = u.displayName || u.name;
+                return (
+                  <div
+                    key={u.id}
+                    className={`flex items-center justify-between gap-4 rounded-xl border p-4 ${
+                      isOwner
+                        ? 'border-red-500/60 bg-red-950/25 shadow-md shadow-red-950/30'
+                        : 'border-[var(--border)] bg-[var(--card-bg)]'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="mb-2 flex items-center gap-3">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {isOwner && (
+                            <span className="flex h-5 w-5 items-center justify-center rounded bg-red-600/30 border border-red-500/50 text-red-400">
+                              <Crown className="h-3.5 w-3.5 shrink-0" />
+                            </span>
+                          )}
+                          <strong className="truncate text-sm font-bold text-[var(--text-main)]">
+                            {displayName}
+                          </strong>
+                          {isOwner && (
+                            <span className="font-mono-tabular rounded bg-red-600 px-2 py-0.5 text-[10px] font-extrabold text-white uppercase tracking-wider shadow-sm">
+                              OWNER
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`font-mono-tabular text-[11px] font-semibold uppercase ${
+                            u.isBlocked
+                              ? 'text-red-400'
+                              : u.online
+                              ? 'text-emerald-400'
+                              : 'text-[var(--text-muted)]'
+                          }`}
+                        >
+                          {u.isBlocked ? 'Blocked' : u.online ? 'Online' : 'Offline'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-[85px_1fr] gap-y-1 text-xs">
+                        <span className="text-[var(--text-muted)]">Device:</span>
+                        <span className="truncate">{u.device}</span>
+                        <span className="text-[var(--text-muted)]">Version:</span>
+                        <span className="font-mono-tabular truncate">{u.version}</span>
+                        <span className="text-[var(--text-muted)]">Country:</span>
+                        <span>
+                          {getFlagEmoji(u.country)} ({u.country})
+                        </span>
+                      </div>
                     </div>
-                    <div className="grid grid-cols-[85px_1fr] gap-y-1 text-xs">
-                      <span className="text-[var(--text-muted)]">Device:</span>
-                      <span className="truncate">{u.device}</span>
-                      <span className="text-[var(--text-muted)]">Version:</span>
-                      <span className="font-mono-tabular truncate">{u.version}</span>
-                      <span className="text-[var(--text-muted)]">Country:</span>
-                      <span>
-                        {getFlagEmoji(u.country)} ({u.country})
-                      </span>
-                    </div>
-                  </div>
 
-                  <div className="flex shrink-0 flex-col items-center gap-2.5">
-                    <label
-                      className="relative inline-flex cursor-pointer items-center"
-                      title={u.isBlocked ? 'Unblock Device' : 'Block Device'}
-                    >
-                      <input
-                        type="checkbox"
-                        aria-label={`Block or unblock ${u.name}`}
-                        checked={u.isBlocked}
-                        onChange={async () => {
-                          const res = await toggleBlockUserApi(token, u.id);
-                          if (res.ok) {
-                            onNotify(
-                              'success',
-                              res.isBlocked ? `Blocked ${u.name}` : `Unblocked ${u.name}`
-                            );
-                            setUsers(await fetchUsers(token));
+                    {!isOwner && (
+                      <div className="flex shrink-0 flex-col items-center gap-2.5">
+                        <label
+                          className="relative inline-flex cursor-pointer items-center"
+                          title={u.isBlocked ? 'Unblock Device' : 'Block Device'}
+                        >
+                          <input
+                            type="checkbox"
+                            aria-label={`Block or unblock ${u.name}`}
+                            checked={u.isBlocked}
+                            onChange={async () => {
+                              const res = await toggleBlockUserApi(token, u.id);
+                              if (res.ok) {
+                                onNotify(
+                                  'success',
+                                  res.isBlocked ? `Blocked ${u.name}` : `Unblocked ${u.name}`
+                                );
+                                setUsers(await fetchUsers(token));
+                              }
+                            }}
+                            className="peer sr-only"
+                          />
+                          <span className="h-6 w-11 rounded-full border border-[var(--border-strong)] bg-[var(--surface-elevated)] transition peer-checked:bg-[var(--primary)]" />
+                          <span className="absolute left-1 h-4 w-4 rounded-full bg-white transition peer-checked:translate-x-5" />
+                        </label>
+                        <button
+                          type="button"
+                          aria-label={`Delete device ${u.name}`}
+                          onClick={() =>
+                            setConfirmAction({
+                              title: 'Delete Device',
+                              message: `Delete device "${u.name}"?`,
+                              onConfirm: async () => {
+                                const res = await deleteUserApi(token, u.id);
+                                if (res.ok) {
+                                  onNotify('success', `Deleted ${u.name}`);
+                                  setUsers(await fetchUsers(token));
+                                }
+                              },
+                            })
                           }
-                        }}
-                        className="peer sr-only"
-                      />
-                      <span className="h-6 w-11 rounded-full border border-[var(--border-strong)] bg-[var(--surface-elevated)] transition peer-checked:bg-[var(--primary)]" />
-                      <span className="absolute left-1 h-4 w-4 rounded-full bg-white transition peer-checked:translate-x-5" />
-                    </label>
-                    <button
-                      type="button"
-                      aria-label={`Delete device ${u.name}`}
-                      onClick={() =>
-                        setConfirmAction({
-                          title: 'Delete Device',
-                          message: `Delete device "${u.name}"?`,
-                          onConfirm: async () => {
-                            const res = await deleteUserApi(token, u.id);
-                            if (res.ok) {
-                              onNotify('success', `Deleted ${u.name}`);
-                              setUsers(await fetchUsers(token));
-                            }
-                          },
-                        })
-                      }
-                      className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--danger)] text-white hover:bg-red-600 cursor-pointer"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                          className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--danger)] text-white hover:bg-red-600 cursor-pointer"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    )}
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>

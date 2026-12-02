@@ -1,4 +1,4 @@
-import { Play, ShieldCheck } from 'lucide-react';
+import { ArrowDownRight, ShieldCheck } from 'lucide-react';
 import { AnimatedNumber } from './AnimatedNumber';
 
 interface HeroSectionProps {
@@ -23,20 +23,24 @@ export function HeroSection({
   const parts = heroTitle.split('Game Mods');
 
   return (
-    <section className="mx-auto w-full max-w-5xl px-4 pt-10 pb-8 text-center md:pt-14 md:pb-12">
+    <section className="mx-auto w-full max-w-6xl px-4 pt-10 pb-8 text-center md:pt-14 md:pb-10">
       <p className="mb-4 text-xs font-medium text-[var(--text-muted)]">
         <span className="font-mono-tabular font-semibold text-[var(--text-main)]">{modsCount}</span>{' '}
-        mods
-        <span aria-hidden="true" className="mx-2 text-red-500">
+        verified releases
+        <span aria-hidden="true" className="mx-2 text-[var(--primary)]">
           ·
         </span>
         <span className="font-mono-tabular font-semibold text-[var(--text-main)]">
           {downloadsCount.toLocaleString()}
         </span>{' '}
-        verified downloads tracked
+        total downloads
+        <span aria-hidden="true" className="mx-2 text-[var(--primary)]">
+          ·
+        </span>
+        <span>.zip, .apk &amp; .lua ready</span>
       </p>
 
-      <h1 className="font-display mx-auto mb-3 max-w-3xl text-3xl font-bold leading-tight text-balance md:text-5xl">
+      <h1 className="font-display mx-auto mb-3.5 max-w-3xl text-3xl font-bold leading-tight tracking-tight text-balance md:text-5xl">
         {parts.length > 1 ? (
           <>
             {parts[0]}
@@ -52,47 +56,47 @@ export function HeroSection({
         {heroSubtitle}
       </p>
 
-      <div className="mb-9 flex flex-wrap justify-center gap-3">
+      <div className="mb-10 flex flex-wrap justify-center gap-3">
         <button
           type="button"
           onClick={onBrowseMods}
-          className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-[var(--primary)] px-6 py-2.5 text-sm font-bold text-white transition hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap shrink-0"
+          className="inline-flex min-h-11 items-center gap-2 rounded-lg bg-[var(--primary)] px-6 py-2.5 text-sm font-bold text-white transition duration-150 hover:bg-[var(--primary-hover)] cursor-pointer whitespace-nowrap shrink-0"
         >
-          <Play className="h-4 w-4 fill-current" />
-          Browse Mods
+          <span>Browse Catalog</span>
+          <ArrowDownRight className="h-4 w-4" />
         </button>
 
         <button
           type="button"
           onClick={onOpenSafety}
-          className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--card-bg)] px-6 py-2.5 text-sm font-semibold text-[var(--text-main)] transition hover:border-[var(--primary)] cursor-pointer whitespace-nowrap shrink-0"
+          className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--card-bg)] px-6 py-2.5 text-sm font-semibold text-[var(--text-main)] transition duration-150 hover:border-[var(--primary)] cursor-pointer whitespace-nowrap shrink-0"
         >
           <ShieldCheck className="h-4 w-4 text-emerald-500" />
-          Is it safe?
+          <span>Safety &amp; Verification</span>
         </button>
       </div>
 
-      <div className="mx-auto grid max-w-xl grid-cols-3 divide-x divide-[var(--border)] border-y border-[var(--border)] py-4">
-        <div className="flex flex-col items-center px-2">
+      <div className="mx-auto grid max-w-2xl grid-cols-3 divide-x divide-[var(--border)] border-y border-[var(--border)] bg-[var(--card-bg)]/60 py-4 rounded-xl">
+        <div className="flex flex-col items-center px-3">
           <AnimatedNumber
             value={downloadsCount}
-            className="font-mono-tabular text-2xl font-bold md:text-3xl"
+            className="font-mono-tabular text-2xl font-bold text-[var(--text-main)] md:text-3xl"
           />
           <span className="mt-1 text-xs font-medium text-[var(--text-muted)]">Downloads</span>
         </div>
-        <div className="flex flex-col items-center px-2">
+        <div className="flex flex-col items-center px-3">
           <AnimatedNumber
             value={visitsCount}
-            className="font-mono-tabular text-2xl font-bold md:text-3xl"
+            className="font-mono-tabular text-2xl font-bold text-[var(--text-main)] md:text-3xl"
           />
-          <span className="mt-1 text-xs font-medium text-[var(--text-muted)]">Total Visits</span>
+          <span className="mt-1 text-xs font-medium text-[var(--text-muted)]">Store Visits</span>
         </div>
-        <div className="flex flex-col items-center px-2">
+        <div className="flex flex-col items-center px-3">
           <AnimatedNumber
             value={modsCount}
-            className="font-mono-tabular text-2xl font-bold md:text-3xl"
+            className="font-mono-tabular text-2xl font-bold text-[var(--primary)] md:text-3xl"
           />
-          <span className="mt-1 text-xs font-medium text-[var(--text-muted)]">Total Mods</span>
+          <span className="mt-1 text-xs font-medium text-[var(--text-muted)]">Available Mods</span>
         </div>
       </div>
     </section>
