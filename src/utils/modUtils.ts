@@ -69,10 +69,45 @@ export function formatEta(seconds: number): string {
 export type PackageExtension = '.zip' | '.apk' | '.lua';
 
 export function getPackageExtension(filename?: string | null): PackageExtension {
-  const lower = (filename || '').toLowerCase().trim();
-  if (lower.endsWith('.apk')) return '.apk';
-  if (lower.endsWith('.lua')) return '.lua';
+  const clean = (filename || '').split(/[?#]/)[0].toLowerCase().trim();
+  if (clean.endsWith('.apk')) return '.apk';
+  if (clean.endsWith('.lua')) return '.lua';
   return '.zip';
+}
+
+export function getModPackageExtension(
+  mod: Pick<ModItem, 'zipFile' | 'downloadUrl'>
+): PackageExtension | null {
+  if (mod.zipFile?.originalName) {
+    return getPackageExtension(mod.zipFile.originalName);
+  }
+  const cleanUrl = (mod.downloadUrl || '').split(/[?#]/)[0].toLowerCase().trim();
+  if (cleanUrl.endsWith('.apk')) return '.apk';
+  if (cleanUrl.endsWith('.lua')) return '.lua';
+  if (cleanUrl.endsWith('.zip')) return '.zip';
+  return null;
+}
+
+export function getModDownloadFilename(
+  mod: Pick<ModItem, 'title' | 'zipFile' | 'downloadUrl'>
+): string {
+  if (mod.zipFile?.originalName) {
+    return sanitizeZipFilename(mod.zipFile.originalName);
+  }
+  const ext = getModPackageExtension(mod);
+  if (ext && mod.downloadUrl) {
+    const urlPath = mod.downloadUrl.split(/[?#]/)[0];
+    const lastSeg = urlPath.split('/').pop() || '';
+    if (lastSeg.toLowerCase().endsWith(ext)) {
+      try {
+        return sanitizeZipFilename(decodeURIComponent(lastSeg));
+      } catch {
+        return sanitizeZipFilename(lastSeg);
+      }
+    }
+    return sanitizeZipFilename(`${mod.title || 'mod_package'}${ext}`);
+  }
+  return sanitizeZipFilename(`${mod.title || 'mod_package'}.zip`);
 }
 
 export function deriveModTitleFromZipName(filename: string): string {

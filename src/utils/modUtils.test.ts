@@ -21,6 +21,8 @@ import {
   formatEta,
   deriveModTitleFromZipName,
   computeFastFileSha256,
+  getModDownloadFilename,
+  getModPackageExtension,
   getPackageExtension,
   detectCountryFromTimezone,
 } from './modUtils';
@@ -280,6 +282,38 @@ test('formatUploadSpeed, formatEta, and deriveModTitleFromZipName format cleanly
   assert.equal(getPackageExtension('mod.APK'), '.apk');
   assert.equal(getPackageExtension('script.lua'), '.lua');
   assert.equal(getPackageExtension('bundle.zip'), '.zip');
+  assert.equal(getPackageExtension('https://cdn.example.com/menu.apk?dl=1#v2'), '.apk');
+  assert.equal(getPackageExtension('https://raw.example.com/aim.lua?token=abc'), '.lua');
+
+  assert.equal(
+    getModPackageExtension({
+      zipFile: null,
+      downloadUrl: 'https://cdn.example.com/mods/patch.lua?raw=1',
+    }),
+    '.lua'
+  );
+  assert.equal(
+    getModPackageExtension({
+      zipFile: null,
+      downloadUrl: 'https://cdn.example.com/mods/client.apk?dl=1',
+    }),
+    '.apk'
+  );
+  assert.equal(
+    getModPackageExtension({
+      zipFile: null,
+      downloadUrl: 'https://mediafire.com/file/abc123',
+    }),
+    null
+  );
+  assert.equal(
+    getModDownloadFilename({
+      title: 'Lua Aimbot',
+      zipFile: null,
+      downloadUrl: 'https://cdn.example.com/scripts/aimbot%20v2.lua?raw=1',
+    }),
+    'aimbot_v2.lua'
+  );
 });
 
 test('computeFastFileSha256 computes valid 64-char hex digest', async () => {
