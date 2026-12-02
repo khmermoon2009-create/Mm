@@ -28,14 +28,12 @@ import type {
 } from './types/mod';
 import {
   clearSavedSessions,
-  downloadModBlobFromServer,
   fetchMods,
   fetchSettings,
   fetchStats,
   getSavedSession,
   heartbeatDevice,
   logoutApi,
-  preflightModDownload,
   recordModStatActionApi,
   saveRoleSession,
   verifyRoleToken,
@@ -44,13 +42,10 @@ import type { AuthRole } from './services/api';
 import {
   detectCountryFromTimezone,
   filterModsByCategory,
-  getModDownloadFilename,
-  getModPackageExtension,
+  getPackageExtension,
   isSafeHttpUrl,
 } from './utils/modUtils';
 import {
-  cacheDownloadedPackageBlob,
-  getCachedDownloadedPackageBlob,
   isLocalOfflinePackage,
   loadLocalPackageBlob,
   syncOfflineStatsEpoch,
@@ -748,8 +743,7 @@ export default function App() {
     revokeActiveDownloadBlobUrl();
 
     const isFilePackage = Boolean(mod.zipFile);
-    const packageExt = getModPackageExtension(mod);
-    const targetFilename = getModDownloadFilename(mod);
+    const targetFilename = mod.zipFile?.originalName || `${mod.title}.zip`;
 
     if (!isFilePackage && !isSafeHttpUrl(mod.downloadUrl)) {
       addToast('error', 'No valid package or download link is attached.');
@@ -757,9 +751,9 @@ export default function App() {
     }
 
     const isLocalPackage = isLocalOfflinePackage(mod.zipFile?.storedName);
-    const isDeviceOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 
-    const trackDownloadStat = () => {
+    try {
+      // Track download stat asynchronously in parallel so transfer starts immediately
       void recordModStatActionApi({
         actionType: 'download',
         modId: mod.id,
@@ -783,9 +777,7 @@ export default function App() {
           }
         })
         .catch(() => {});
-    };
 
-    try {
       if (isFilePackage && mod.zipFile) {
         if (isLocalPackage) {
           const localBlob = await loadLocalPackageBlob(mod.zipFile.storedName);
@@ -793,7 +785,6 @@ export default function App() {
             addToast('error', 'Local offline file was removed from device storage.');
             return;
           }
-          trackDownloadStat();
           const blobUrl = URL.createObjectURL(localBlob);
           downloadBlobUrlRef.current = blobUrl;
           triggerBrowserFileSave(blobUrl, targetFilename);
@@ -801,92 +792,20 @@ export default function App() {
           return;
         }
 
-        if (isDeviceOffline) {
-          const cachedBlob = await getCachedDownloadedPackageBlob(
-            mod.zipFile.storedName,
-            mod.zipFile.sha256
-          );
-          if (cachedBlob) {
-            trackDownloadStat();
-            const blobUrl = URL.createObjectURL(cachedBlob);
-            downloadBlobUrlRef.current = blobUrl;
-            triggerBrowserFileSave(blobUrl, targetFilename);
-            addToast('download', `Downloaded ${targetFilename} (Cached)`);
-            return;
-          }
-          addToast('error', 'Internet connection is required to download online packages.');
-          return;
-        }
-
-        // Preflight check prevents Chrome from silently downloading a broken JSON error page
-        const preflight = await preflightModDownload(mod.id);
-        if (!preflight.ok) {
-          addToast('error', preflight.error || 'File unavailable on server.');
-          return;
-        }
-
-        trackDownloadStat();
-
-        // For .lua scripts, download via Blob so browsers never open raw Lua text in a tab
-        if (packageExt === '.lua' && mod.zipFile.sizeBytes <= 8 * 1024 * 1024) {
-          const dlRes = await downloadModBlobFromServer(mod.id);
-          if (!dlRes.ok || !dlRes.blob) {
-            addToast('error', dlRes.error || `Failed to download ${targetFilename}.`);
-            return;
-          }
-          void cacheDownloadedPackageBlob(
-            mod.zipFile.storedName,
-            dlRes.blob,
-            targetFilename,
-            mod.zipFile.sha256
-          );
-          const blobUrl = URL.createObjectURL(dlRes.blob);
-          downloadBlobUrlRef.current = blobUrl;
-          triggerBrowserFileSave(blobUrl, targetFilename);
-          addToast('download', `Downloaded ${targetFilename}`);
-          return;
-        }
-
-        // Direct native browser internet stream for .zip and .apk packages (supports resume & large files)
+        // Direct native Google Chrome download for server packages
         triggerBrowserFileSave(mod.id, targetFilename);
-        addToast('download', `Downloading ${targetFilename} via internet...`);
+        addToast('download', `Downloading ${targetFilename}...`);
         return;
-      }
-
-      if (isDeviceOffline) {
-        addToast('error', 'Internet connection is required to download from this link.');
-        return;
-      }
-
-      trackDownloadStat();
-
-      if (packageExt === '.lua') {
-        try {
-          const extRes = await fetch(mod.downloadUrl, { cache: 'no-store' });
-          if (extRes.ok) {
-            const luaBlob = await extRes.blob();
-            const blobUrl = URL.createObjectURL(luaBlob);
-            downloadBlobUrlRef.current = blobUrl;
-            triggerBrowserFileSave(blobUrl, targetFilename);
-            addToast('download', `Downloaded ${targetFilename}`);
-            return;
-          }
-        } catch {
-          // CORS-blocked external host; fall through to direct browser download/tab
-        }
       }
 
       const a = document.createElement('a');
       a.href = mod.downloadUrl;
-      if (packageExt) {
-        a.download = targetFilename;
-      }
       a.target = '_blank';
       a.rel = 'noopener noreferrer';
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      addToast('download', packageExt ? `Downloading ${targetFilename}...` : 'Opening download link...');
+      addToast('download', 'Opening download link...');
     } catch {
       addToast('error', 'Error starting download.');
     }
@@ -970,8 +889,10 @@ export default function App() {
 
     const matched = byCategory.filter((mod) => {
       if (formatFilter !== 'all') {
-        const modExt = getModPackageExtension(mod);
-        if (modExt !== formatFilter) return false;
+        const matchesFormat = mod.zipFile
+          ? getPackageExtension(mod.zipFile.originalName) === formatFilter
+          : (mod.downloadUrl || '').toLowerCase().includes(formatFilter);
+        if (!matchesFormat) return false;
       }
 
       if (query) {
