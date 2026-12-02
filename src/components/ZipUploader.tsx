@@ -34,15 +34,33 @@ interface ZipUploaderProps {
   token: string;
   value: ZipPackageMeta | null;
   onChange: (zipFile: ZipPackageMeta | null) => void;
+  isEditingExisting?: boolean;
+  autoUpdating?: boolean;
+  forceOnlineMode?: boolean;
+  onUploadingChange?: (uploading: boolean) => void;
 }
 
-export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
+export function ZipUploader({
+  token,
+  value,
+  onChange,
+  isEditingExisting = false,
+  autoUpdating = false,
+  forceOnlineMode = false,
+  onUploadingChange,
+}: ZipUploaderProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [localOnly, setLocalOnly] = useState<boolean>(false);
+  const effectiveLocalOnly = forceOnlineMode ? false : localOnly;
   const [activeFileName, setActiveFileName] = useState('');
+
+  function setUploadingState(next: boolean) {
+    setUploading(next);
+    onUploadingChange?.(next);
+  }
   const [progressInfo, setProgressInfo] = useState<ZipUploadProgress>({
     percent: 0,
     loadedBytes: 0,
@@ -119,10 +137,11 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
     }
 
     const useOfflineMode =
-      localOnly || (typeof navigator !== 'undefined' && navigator.onLine === false);
+      effectiveLocalOnly ||
+      (!forceOnlineMode && typeof navigator !== 'undefined' && navigator.onLine === false);
 
     setActiveFileName(file.name);
-    setUploading(true);
+    setUploadingState(true);
     setProgressInfo({
       percent: 0,
       loadedBytes: 0,
@@ -134,7 +153,7 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
 
     if (useOfflineMode) {
       await saveLocallyWithoutInternet(file);
-      setUploading(false);
+      setUploadingState(false);
       return;
     }
 
@@ -156,20 +175,20 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
     }
 
     if (res.aborted) {
-      setUploading(false);
+      setUploadingState(false);
       setError('Upload cancelled.');
       return;
     }
 
-    // Automatic no-internet fallback ONLY when device is actually offline
+    // Automatic no-internet fallback ONLY when device is actually offline and not editing an online mod
     const isDeviceOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-    if ((!res.ok || !res.zipFile) && isDeviceOffline) {
+    if ((!res.ok || !res.zipFile) && isDeviceOffline && !forceOnlineMode) {
       await saveLocallyWithoutInternet(file);
-      setUploading(false);
+      setUploadingState(false);
       return;
     }
 
-    setUploading(false);
+    setUploadingState(false);
 
     if (!res.ok || !res.zipFile) {
       setError(res.error || 'Failed to upload package file to server.');
@@ -188,8 +207,10 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
     progressInfo.stage === 'hashing'
       ? 'Verifying SHA-256 & header...'
       : progressInfo.stage === 'finalizing'
-      ? `Finalizing ${activeExt} package...`
-      : localOnly || (typeof navigator !== 'undefined' && !navigator.onLine)
+      ? isEditingExisting
+        ? `Applying ${activeExt} to mod...`
+        : `Finalizing ${activeExt} package...`
+      : effectiveLocalOnly || (!forceOnlineMode && typeof navigator !== 'undefined' && !navigator.onLine)
       ? 'Saving locally (No Internet)...'
       : 'Turbo binary upload...';
 
@@ -202,35 +223,43 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
     <div className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-color)] px-3 py-2">
         <div className="flex items-center gap-2 text-xs">
-          {localOnly ? (
+          {effectiveLocalOnly ? (
             <WifiOff className="h-3.5 w-3.5 text-emerald-400" />
           ) : (
             <HardDrive className="h-3.5 w-3.5 text-[var(--primary)]" />
           )}
           <span className="font-medium text-[var(--text-main)]">
-            {localOnly ? 'Local Offline Only (This Device)' : 'Online Server Upload (Use Internet)'}
+            {effectiveLocalOnly
+              ? 'Local Offline Only (This Device)'
+              : isEditingExisting
+              ? 'Online Server Upload (Updates Mod Immediately)'
+              : 'Online Server Upload (Use Internet)'}
           </span>
         </div>
 
         <button
           type="button"
-          onClick={() => setLocalOnly((v) => !v)}
-          disabled={uploading}
-          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-bold transition cursor-pointer whitespace-nowrap ${
-            localOnly
-              ? 'border-amber-500/50 bg-amber-950/40 text-amber-300'
-              : 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300 hover:border-[var(--primary)]'
+          onClick={() => {
+            if (!forceOnlineMode) setLocalOnly((v) => !v);
+          }}
+          disabled={uploading || forceOnlineMode}
+          className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-bold transition whitespace-nowrap ${
+            forceOnlineMode
+              ? 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300 opacity-85 cursor-not-allowed'
+              : effectiveLocalOnly
+              ? 'border-amber-500/50 bg-amber-950/40 text-amber-300 cursor-pointer'
+              : 'border-emerald-500/40 bg-emerald-950/30 text-emerald-300 hover:border-[var(--primary)] cursor-pointer'
           }`}
         >
           <WifiOff className="h-3 w-3" />
-          <span>{localOnly ? 'Offline Only: ON' : 'Use Internet: ON'}</span>
+          <span>{effectiveLocalOnly ? 'Offline Only: ON' : 'Use Internet: ON'}</span>
         </button>
       </div>
 
       <input
         ref={inputRef}
         type="file"
-        accept=".zip,.apk,.lua,application/zip,application/vnd.android.package-archive,text/plain,text/x-lua"
+        accept=".zip,.apk,.lua,application/zip,application/vnd.android.package-archive,application/octet-stream,text/plain,text/x-lua"
         aria-label="Upload .zip, .apk, or .lua package file"
         data-testid="zip-file-input"
         className="hidden"
@@ -252,11 +281,16 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
                 <UploadedIcon className="h-5 w-5" />
               </div>
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
                   <p className="font-mono-tabular truncate text-sm font-bold text-[var(--text-main)]">
                     {value.originalName}
                   </p>
+                  {autoUpdating && (
+                    <span className="font-mono-tabular rounded border border-amber-500/40 bg-amber-950/40 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                      Syncing to mod...
+                    </span>
+                  )}
                 </div>
                 <p className="font-mono-tabular mt-0.5 text-xs text-[var(--text-muted)]">
                   {value.sizeFormatted} ({value.sizeBytes.toLocaleString()} bytes) ·{' '}
@@ -380,10 +414,16 @@ export function ZipUploader({ token, value, onChange }: ZipUploaderProps) {
           ) : (
             <>
               <UploadCloud className="mx-auto mb-2 h-8 w-8 text-[var(--primary)]" />
-              <p className="text-sm font-semibold">Drop a .zip, .apk, or .lua file here</p>
+              <p className="text-sm font-semibold">
+                {isEditingExisting
+                  ? 'Upload new .zip, .apk, or .lua to update this mod immediately'
+                  : 'Drop a .zip, .apk, or .lua file here'}
+              </p>
               <p className="mt-1 text-xs text-[var(--text-muted)]">
-                {localOnly
+                {effectiveLocalOnly
                   ? 'Offline device storage only (not visible to internet visitors) · Up to 1 GB'
+                  : isEditingExisting
+                  ? 'Online server upload · Saves into this mod automatically right after upload'
                   : 'Online server upload via internet · Verified .zip, .apk & .lua up to 1 GB'}
               </p>
 

@@ -55,6 +55,7 @@ import {
   saveModApi,
   saveSettingsApi,
   toggleBlockUserApi,
+  updateModPackageApi,
 } from '../services/api';
 import {
   deriveModTitleFromZipName,
@@ -63,6 +64,7 @@ import {
   isSafeHttpUrl,
   validateModInput,
 } from '../utils/modUtils';
+import { isLocalOfflinePackage } from '../utils/offlineStore';
 import { RealOnlineTerminal } from './RealOnlineTerminal';
 import { ZipUploader } from './ZipUploader';
 
@@ -189,6 +191,9 @@ export function OwnerDashboard({
   const [sourceMode, setSourceMode] = useState<'zip' | 'url'>('zip');
   const [modZipFile, setModZipFile] = useState<ZipPackageMeta | null>(null);
   const [modDownloadUrl, setModDownloadUrl] = useState('');
+  const [uploadingPackage, setUploadingPackage] = useState(false);
+  const [autoUpdatingPackage, setAutoUpdatingPackage] = useState(false);
+  const [editingIsLocalMod, setEditingIsLocalMod] = useState(false);
   const [savingMod, setSavingMod] = useState(false);
   const [modError, setModError] = useState<string | null>(null);
 
@@ -223,9 +228,7 @@ export function OwnerDashboard({
       setLoaderSubtitle(cfg.loaderSubtitle || '');
       setLoaderImage(cfg.loaderImage || '');
       setLoaderPreviewFailed(false);
-      if (!modCategory && cfg.categories.length > 0) {
-        setModCategory(cfg.categories[0].id);
-      }
+      setModCategory((prev) => prev || cfg.categories[0]?.id || 'action');
     } else if (mRes.status !== 'fulfilled') {
       onNotify('error', 'Failed to load Owner dashboard data.');
     }
@@ -510,6 +513,8 @@ export function OwnerDashboard({
     setSourceMode('zip');
     setModZipFile(null);
     setModDownloadUrl('');
+    setEditingIsLocalMod(false);
+    setAutoUpdatingPackage(false);
     setModError(null);
   }
 
@@ -517,7 +522,7 @@ export function OwnerDashboard({
     setEditModId(mod.id);
     setModTitle(mod.title);
     setModGame(mod.game);
-    setModCategory(mod.category);
+    setModCategory(mod.category || settings?.categories[0]?.id || 'action');
     setModDesc(mod.desc);
     setModImages(mod.images || []);
     setModAuthor(mod.author || 'Loch');
@@ -530,18 +535,58 @@ export function OwnerDashboard({
       setSourceMode('zip');
       setModZipFile(mod.zipFile);
       setModDownloadUrl('');
+      setEditingIsLocalMod(isLocalOfflinePackage(mod.zipFile.storedName));
     } else {
       setSourceMode('url');
       setModZipFile(null);
       setModDownloadUrl(mod.downloadUrl || '');
+      setEditingIsLocalMod(false);
     }
     setModError(null);
     document.getElementById('owner-mod-section')?.scrollIntoView({ behavior: 'smooth' });
   }
 
+  async function handleZipPackageChange(uploaded: ZipPackageMeta | null) {
+    setModError(null);
+    setModZipFile(uploaded);
+    if (!uploaded) return;
+
+    setModSize(uploaded.sizeFormatted);
+    if (!modTitle.trim()) {
+      setModTitle(deriveModTitleFromZipName(uploaded.originalName));
+    }
+
+    if (editModId !== null) {
+      setAutoUpdatingPackage(true);
+      const patchRes = await updateModPackageApi(token, editModId, uploaded, uploaded.sizeFormatted);
+      setAutoUpdatingPackage(false);
+
+      if (!patchRes.ok || !patchRes.mod) {
+        setModError(patchRes.error || 'Failed to update uploaded file into this mod.');
+        onNotify('error', patchRes.error || 'Failed to update mod file.');
+        return;
+      }
+
+      const updatedMod = patchRes.mod;
+      setModZipFile(updatedMod.zipFile ?? uploaded);
+      setModSize(updatedMod.size || uploaded.sizeFormatted);
+      setMods((prev) => prev.map((m) => (m.id === updatedMod.id ? updatedMod : m)));
+      onModsChanged();
+      onNotify(
+        'success',
+        `Updated "${updatedMod.title}" with ${uploaded.originalName} immediately!`
+      );
+    }
+  }
+
   async function handleSaveMod(e: React.FormEvent) {
     e.preventDefault();
     setModError(null);
+
+    if (uploadingPackage || autoUpdatingPackage) {
+      setModError('Please wait for the file upload & sync to complete.');
+      return;
+    }
 
     const activeZip = sourceMode === 'zip' ? modZipFile : null;
     const activeUrl = sourceMode === 'url' ? modDownloadUrl.trim() : '';
@@ -1431,10 +1476,41 @@ export function OwnerDashboard({
           id="owner-mod-section"
           className="mb-5 rounded-xl border border-[var(--border-strong)] bg-[var(--card-bg)] p-5"
         >
-          <h2 className="font-display mb-4 flex items-center gap-2 text-lg font-bold">
-            <PlusCircle className="h-5 w-5 text-[var(--primary)]" />
-            {editModId ? 'Edit Mod & Package (.zip / .apk / .lua)' : 'Add Mod & Upload (.zip / .apk / .lua)'}
-          </h2>
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-display flex items-center gap-2 text-lg font-bold">
+              <PlusCircle className="h-5 w-5 text-[var(--primary)]" />
+              {editModId ? 'Edit Mod & Package (.zip / .apk / .lua)' : 'Add Mod & Upload (.zip / .apk / .lua)'}
+            </h2>
+            {editModId && (
+              <button
+                type="button"
+                onClick={resetModForm}
+                className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs font-semibold text-[var(--text-main)] hover:border-[var(--primary)] cursor-pointer"
+              >
+                New Mod Mode
+              </button>
+            )}
+          </div>
+
+          {editModId && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-950/25 px-3.5 py-2.5 text-xs">
+              <div className="min-w-0">
+                <span className="font-mono-tabular font-bold uppercase tracking-wider text-red-400">
+                  EDITING MOD #{editModId}
+                </span>
+                <p className="truncate font-semibold text-[var(--text-main)]">
+                  {modTitle || 'Selected Mod'} — Upload/Replace .zip, .apk, or .lua below to update immediately
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={resetModForm}
+                className="shrink-0 rounded-md border border-red-500/40 bg-black/30 px-2.5 py-1 text-[11px] font-bold text-red-300 hover:bg-red-600 hover:text-white cursor-pointer"
+              >
+                Cancel Edit
+              </button>
+            </div>
+          )}
 
           <form
             onSubmit={handleSaveMod}
@@ -1484,6 +1560,10 @@ export function OwnerDashboard({
                   onChange={(e) => setModCategory(e.target.value)}
                   className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-color)] px-3 py-2.5 text-sm outline-none focus:border-[var(--primary)]"
                 >
+                  {modCategory &&
+                    !(settings?.categories || []).some((c) => c.id === modCategory) && (
+                      <option value={modCategory}>{modCategory}</option>
+                    )}
                   {(settings?.categories || []).map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name}
@@ -1562,14 +1642,12 @@ export function OwnerDashboard({
                 <ZipUploader
                   token={token}
                   value={modZipFile}
+                  isEditingExisting={editModId !== null}
+                  autoUpdating={autoUpdatingPackage}
+                  forceOnlineMode={editModId !== null && !editingIsLocalMod}
+                  onUploadingChange={setUploadingPackage}
                   onChange={(uploaded) => {
-                    setModZipFile(uploaded);
-                    if (uploaded) {
-                      setModSize(uploaded.sizeFormatted);
-                      if (!modTitle.trim()) {
-                        setModTitle(deriveModTitleFromZipName(uploaded.originalName));
-                      }
-                    }
+                    void handleZipPackageChange(uploaded);
                   }}
                 />
               ) : (
@@ -1691,11 +1769,19 @@ export function OwnerDashboard({
             <div className="flex flex-col gap-2 sm:flex-row">
               <button
                 type="submit"
-                disabled={savingMod}
+                disabled={savingMod || uploadingPackage || autoUpdatingPackage}
                 className="flex min-h-11 flex-1 items-center justify-center gap-2 rounded-lg bg-[var(--primary)] py-3 text-sm font-bold text-white transition hover:bg-[var(--primary-hover)] disabled:opacity-60 cursor-pointer"
               >
                 <Plus className="h-4 w-4" />
-                {savingMod ? 'Saving...' : editModId ? 'Save Changes' : 'Add Mod'}
+                {uploadingPackage
+                  ? 'Uploading File...'
+                  : autoUpdatingPackage
+                  ? 'Updating Mod...'
+                  : savingMod
+                  ? 'Saving...'
+                  : editModId
+                  ? 'Save Changes'
+                  : 'Add Mod'}
               </button>
               {editModId && (
                 <button
