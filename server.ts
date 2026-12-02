@@ -2,6 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { GridFSBucket, MongoClient } from 'mongodb';
@@ -23,6 +24,7 @@ import {
   ensureDeviceLedger,
   findZipEocd,
   formatFileSize,
+  getPackageExtension,
   isSafeHttpUrl,
   isZipMagicBytes,
   parseCentralDirectoryEntries,
@@ -30,35 +32,91 @@ import {
   recordUniqueDeviceVisit,
   sanitizeZipFilename,
   validateModInput,
+  isOwnerDevice,
 } from './src/utils/modUtils.ts';
 import type { ZipBuildEntry } from './src/utils/modUtils.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const ROOT_DIR = process.cwd();
-const DATA_DIR = path.resolve(ROOT_DIR, 'data');
-const requestedUploadsDir = process.env.UPLOADS_DIR?.trim()
-  ? path.resolve(process.env.UPLOADS_DIR.trim())
-  : path.resolve(ROOT_DIR, 'uploads');
+const DEFAULT_LOCAL_DATA_DIR = path.resolve(ROOT_DIR, 'data');
 
-function resolveWritableUploadsDir(preferred: string): string {
+function isDirWritable(dirPath: string): boolean {
   try {
-    fs.mkdirSync(preferred, { recursive: true });
-    return preferred;
-  } catch (err) {
-    const fallback = path.resolve(ROOT_DIR, 'uploads');
-    console.warn(
-      `UPLOADS_DIR "${preferred}" is not writable (${err instanceof Error ? err.message : err}); falling back to "${fallback}".`
-    );
-    fs.mkdirSync(fallback, { recursive: true });
-    return fallback;
+    fs.mkdirSync(dirPath, { recursive: true });
+    const probe = path.resolve(dirPath, `.write-probe-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(probe, 'ok');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
   }
 }
 
+function resolveWritableDataDir(): { dir: string; persistentDisk: boolean } {
+  const envDataDir = process.env.DATA_DIR?.trim();
+  if (envDataDir) {
+    const resolved = path.resolve(envDataDir);
+    if (isDirWritable(resolved)) {
+      return { dir: resolved, persistentDisk: true };
+    }
+    console.warn(`DATA_DIR "${resolved}" is not writable; falling back to "${DEFAULT_LOCAL_DATA_DIR}".`);
+  }
+
+  // Auto-detect Render Persistent Disk standard mount path
+  const renderVarData = '/var/data';
+  if (fs.existsSync(renderVarData) && isDirWritable(renderVarData)) {
+    return { dir: renderVarData, persistentDisk: true };
+  }
+
+  fs.mkdirSync(DEFAULT_LOCAL_DATA_DIR, { recursive: true });
+  return { dir: DEFAULT_LOCAL_DATA_DIR, persistentDisk: false };
+}
+
+const { dir: DATA_DIR, persistentDisk: HAS_PERSISTENT_DISK } = resolveWritableDataDir();
+
+const requestedUploadsDir = process.env.UPLOADS_DIR?.trim()
+  ? path.resolve(process.env.UPLOADS_DIR.trim())
+  : HAS_PERSISTENT_DISK
+  ? path.resolve(DATA_DIR, 'uploads')
+  : path.resolve(ROOT_DIR, 'uploads');
+
+function resolveWritableUploadsDir(preferred: string): string {
+  if (isDirWritable(preferred)) {
+    return preferred;
+  }
+  const fallback = path.resolve(ROOT_DIR, 'uploads');
+  console.warn(
+    `UPLOADS_DIR "${preferred}" is not writable; falling back to "${fallback}".`
+  );
+  fs.mkdirSync(fallback, { recursive: true });
+  return fallback;
+}
+
 const DB_PATH = path.resolve(DATA_DIR, 'db.json');
+const DB_BACKUP_PATH = path.resolve(DATA_DIR, 'db.backup.json');
 const CREDENTIALS_PATH = path.resolve(DATA_DIR, 'credentials.json');
 const LEGACY_ADMIN_PATH = path.resolve(DATA_DIR, 'admin.json');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
+// Seed freshly mounted persistent disk from bundled repo ./data files if needed
+if (DATA_DIR !== DEFAULT_LOCAL_DATA_DIR) {
+  const bundledDb = path.resolve(DEFAULT_LOCAL_DATA_DIR, 'db.json');
+  const bundledCreds = path.resolve(DEFAULT_LOCAL_DATA_DIR, 'credentials.json');
+  if (!fs.existsSync(DB_PATH) && fs.existsSync(bundledDb)) {
+    try {
+      fs.copyFileSync(bundledDb, DB_PATH);
+    } catch {
+      // ignore seed copy error
+    }
+  }
+  if (!fs.existsSync(CREDENTIALS_PATH) && fs.existsSync(bundledCreds)) {
+    try {
+      fs.copyFileSync(bundledCreds, CREDENTIALS_PATH);
+    } catch {
+      // ignore seed copy error
+    }
+  }
+}
+
 const UPLOADS_DIR = resolveWritableUploadsDir(requestedUploadsDir);
 
 type AuthRole = 'admin' | 'owner';
@@ -112,12 +170,49 @@ const TOKEN_SECRET = resolveTokenSecret();
 const revokedTokens = new Set<string>();
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
+interface MongoGlobalStateDoc {
+  _id: string;
+  schemaVersion?: number;
+  updatedAt?: number;
+  data: {
+    settings: SiteSettings;
+    stats: StatsData;
+    mods?: ModItem[];
+    users?: UserDevice[];
+  };
+}
+
+interface MongoModDoc {
+  _id: string;
+  order: number;
+  data: ModItem;
+}
+
+interface MongoUserDoc {
+  _id: string;
+  order: number;
+  data: UserDevice;
+}
+
 let mongoClient: MongoClient | null = null;
 let mongoDb: Db | null = null;
-let mongoStateColl: Collection<{ _id: string; data: DatabaseSchema }> | null = null;
+let mongoStateColl: Collection<MongoGlobalStateDoc> | null = null;
+let mongoModsColl: Collection<MongoModDoc> | null = null;
+let mongoUsersColl: Collection<MongoUserDoc> | null = null;
 let mongoCredsColl: Collection<{ _id: string; data: CredentialsFile }> | null = null;
 let mongoGridFs: GridFSBucket | null = null;
 let dbBackend: 'mongodb' | 'local' = 'local';
+let lastMongoError: string | null = null;
+let lastMongoSyncAt: number | null = null;
+let mongoConnectingPromise: Promise<boolean> | null = null;
+let mongoReconnectTimer: NodeJS.Timeout | null = null;
+let mongoFlushPromise: Promise<void> | null = null;
+let mongoRetryTimer: NodeJS.Timeout | null = null;
+let mongoRetryDelayMs = 3000;
+let dirtyState = false;
+let dirtyMods = false;
+let dirtyUsers = false;
+let localMutationsBeforeMongo = 0;
 
 function createInitialDatabase(): DatabaseSchema {
   return {
@@ -179,18 +274,23 @@ function createInitialDatabase(): DatabaseSchema {
 }
 
 function normalizeDatabase(raw: DatabaseSchema): DatabaseSchema {
-  if (!raw.stats) {
-    raw.stats = {
-      visits: 0,
-      global_downloads: 0,
-      global_loves: 0,
-      global_ratings: 0,
-      total_users: 0,
-      resetEpoch: 1,
-      mods: {},
-      logs: [],
-      deviceLedger: createEmptyDeviceLedger(),
+  const defaults = createInitialDatabase();
+  if (!raw.settings || typeof raw.settings !== 'object') {
+    raw.settings = defaults.settings;
+  } else {
+    raw.settings = {
+      ...defaults.settings,
+      ...raw.settings,
+      categories: Array.isArray(raw.settings.categories)
+        ? raw.settings.categories
+        : defaults.settings.categories,
+      communityLinks: Array.isArray(raw.settings.communityLinks)
+        ? raw.settings.communityLinks
+        : defaults.settings.communityLinks,
     };
+  }
+  if (!raw.stats) {
+    raw.stats = defaults.stats;
   }
   raw.stats.deviceLedger = ensureDeviceLedger(raw.stats.deviceLedger);
   if (typeof raw.stats.resetEpoch !== 'number') {
@@ -198,80 +298,492 @@ function normalizeDatabase(raw: DatabaseSchema): DatabaseSchema {
   }
   if (!Array.isArray(raw.mods)) raw.mods = [];
   if (!Array.isArray(raw.users)) raw.users = [];
+  else {
+    for (const u of raw.users) {
+      if (isOwnerDevice(u)) {
+        u.name = 'Owner';
+        u.isOwner = true;
+        u.isBlocked = false;
+        if (!u.device || u.device === 'Android Phone') {
+          u.device = 'Xiaomi Redmi Note 9 (M2007J22C)';
+        }
+        if (
+          !u.version ||
+          u.version === 'Android 10' ||
+          u.version === 'Android 10 (MIUI V14.0.6.0.SJECNXM)' ||
+          u.version === 'Unknown OS'
+        ) {
+          u.version = 'Android 12 (MIUI V14.0.6.0.SJECNXM)';
+        }
+      }
+    }
+    raw.users.sort((a, b) => {
+      const aIs = isOwnerDevice(a);
+      const bIs = isOwnerDevice(b);
+      if (aIs && !bIs) return -1;
+      if (!aIs && bIs) return 1;
+      return 0;
+    });
+  }
   if (!Array.isArray(raw.stats.logs)) raw.stats.logs = [];
   if (!raw.stats.mods || typeof raw.stats.mods !== 'object') raw.stats.mods = {};
   return raw;
 }
 
-function loadLocalDb(): DatabaseSchema {
-  if (!fs.existsSync(DB_PATH)) {
-    const seeded = createInitialDatabase();
-    fs.writeFileSync(DB_PATH, JSON.stringify(seeded, null, 2));
-    return seeded;
-  }
+function writeJsonAtomic(targetPath: string, payload: unknown): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = `${targetPath}.tmp-${process.pid}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2));
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function writeLocalDbFiles(snapshot: DatabaseSchema, alsoUpdateBackup = true): void {
   try {
-    const raw = fs.readFileSync(DB_PATH, 'utf-8');
-    return normalizeDatabase(JSON.parse(raw) as DatabaseSchema);
-  } catch {
-    const seeded = createInitialDatabase();
-    fs.writeFileSync(DB_PATH, JSON.stringify(seeded, null, 2));
-    return seeded;
+    writeJsonAtomic(DB_PATH, snapshot);
+    if (alsoUpdateBackup) {
+      writeJsonAtomic(DB_BACKUP_PATH, snapshot);
+    }
+  } catch (err) {
+    console.error('Failed to write local database file:', err instanceof Error ? err.message : err);
   }
+}
+
+function tryReadDbFile(filePath: string): DatabaseSchema | null {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    if (!raw.trim()) return null;
+    const parsed = JSON.parse(raw) as DatabaseSchema;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return normalizeDatabase(parsed);
+  } catch {
+    return null;
+  }
+}
+
+function loadLocalDb(): DatabaseSchema {
+  const primary = tryReadDbFile(DB_PATH);
+  if (primary) {
+    return primary;
+  }
+
+  const backup = tryReadDbFile(DB_BACKUP_PATH);
+  if (backup) {
+    console.warn('Recovered local database from db.backup.json after primary file failure.');
+    writeLocalDbFiles(backup, false);
+    return backup;
+  }
+
+  const seeded = createInitialDatabase();
+  writeLocalDbFiles(seeded, true);
+  return seeded;
 }
 
 let db: DatabaseSchema = loadLocalDb();
 
-async function initMongoIfConfigured(): Promise<void> {
-  const uri = process.env.MONGODB_URI?.trim();
-  if (!uri) return;
+function hasMeaningfulData(candidate: DatabaseSchema): boolean {
+  return (
+    candidate.mods.length > 0 ||
+    candidate.stats.visits > 0 ||
+    candidate.stats.global_downloads > 0 ||
+    candidate.stats.global_loves > 0 ||
+    candidate.stats.global_ratings > 0 ||
+    candidate.users.length > 0
+  );
+}
 
-  try {
-    mongoClient = new MongoClient(uri, { serverSelectionTimeoutMS: 6000 });
-    await mongoClient.connect();
-    mongoDb = mongoClient.db('gm_mod');
-    mongoStateColl = mongoDb.collection<{ _id: string; data: DatabaseSchema }>('lmod_state');
-    mongoCredsColl = mongoDb.collection<{ _id: string; data: CredentialsFile }>('lmod_creds');
-    mongoGridFs = new GridFSBucket(mongoDb, { bucketName: 'zips' });
+function capUsersForStorage(users: UserDevice[]): UserDevice[] {
+  if (users.length <= 2000) return users;
+  const owners = users.filter((u) => isOwnerDevice(u));
+  const guests = users
+    .filter((u) => !isOwnerDevice(u))
+    .sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0))
+    .slice(0, Math.max(0, 2000 - owners.length));
+  return [...owners, ...guests];
+}
 
-    const existingState = await mongoStateColl.findOne({ _id: 'global' });
-    if (existingState?.data) {
-      db = normalizeDatabase(existingState.data);
+function buildCompactStatePayload(snapshot: DatabaseSchema): MongoGlobalStateDoc['data'] {
+  const ledger = ensureDeviceLedger(snapshot.stats.deviceLedger);
+  // Keep deviceLedger bounded so lmod_state never approaches MongoDB's 16 MB BSON limit
+  if (ledger.visitedDevices.length > 20_000) {
+    ledger.visitedDevices = ledger.visitedDevices.slice(-20_000);
+  }
+  return {
+    settings: snapshot.settings,
+    stats: {
+      ...snapshot.stats,
+      logs: Array.isArray(snapshot.stats.logs) ? snapshot.stats.logs.slice(0, 60) : [],
+      deviceLedger: ledger,
+    },
+  };
+}
+
+function mergeLocalMutationsIntoMongoDb(
+  mongoSnap: DatabaseSchema,
+  localSnap: DatabaseSchema
+): DatabaseSchema {
+  const mongoModIds = new Set(mongoSnap.mods.map((m) => m.id));
+  const extraLocalMods = localSnap.mods.filter((m) => !mongoModIds.has(m.id));
+  const mergedMods = [...extraLocalMods, ...mongoSnap.mods];
+
+  const mergedStatsMods: StatsData['mods'] = { ...mongoSnap.stats.mods };
+  for (const [id, entry] of Object.entries(localSnap.stats.mods || {})) {
+    const prev = mergedStatsMods[id];
+    if (!prev) {
+      mergedStatsMods[id] = entry;
     } else {
-      await mongoStateColl.updateOne(
-        { _id: 'global' },
-        { $set: { data: db } },
-        { upsert: true }
-      );
+      mergedStatsMods[id] = {
+        downloads: Math.max(prev.downloads || 0, entry.downloads || 0),
+        loves: Math.max(prev.loves || 0, entry.loves || 0),
+        ratings: Math.max(prev.ratings || 0, entry.ratings || 0),
+      };
     }
+  }
 
-    // Sync local credentials into Mongo if Mongo has none yet
-    const existingCreds = await mongoCredsColl.findOne({ _id: 'auth' });
-    const localCreds = loadCredentialsFile();
-    if (!existingCreds && (localCreds.admin || localCreds.owner)) {
+  const mongoLedger = ensureDeviceLedger(mongoSnap.stats.deviceLedger);
+  const localLedger = ensureDeviceLedger(localSnap.stats.deviceLedger);
+  const mergedVisited = Array.from(
+    new Set([...mongoLedger.visitedDevices, ...localLedger.visitedDevices])
+  ).slice(-20_000);
+
+  const mergeActionMap = (
+    a: Record<string, string[]>,
+    b: Record<string, string[]>
+  ): Record<string, string[]> => {
+    const out: Record<string, string[]> = { ...a };
+    for (const [dev, list] of Object.entries(b)) {
+      const existing = Array.isArray(out[dev]) ? out[dev] : [];
+      out[dev] = Array.from(new Set([...existing, ...(Array.isArray(list) ? list : [])]));
+    }
+    return out;
+  };
+
+  const userMap = new Map<string, UserDevice>();
+  for (const u of [...mongoSnap.users, ...localSnap.users]) {
+    const prev = userMap.get(u.deviceId || u.id);
+    if (!prev || (u.lastSeen || 0) > (prev.lastSeen || 0)) {
+      userMap.set(u.deviceId || u.id, u);
+    }
+  }
+  const mergedUsers = capUsersForStorage(Array.from(userMap.values()));
+
+  return normalizeDatabase({
+    settings: mongoSnap.settings,
+    mods: mergedMods,
+    stats: {
+      visits: Math.max(mongoSnap.stats.visits || 0, localSnap.stats.visits || 0),
+      global_downloads: Math.max(
+        mongoSnap.stats.global_downloads || 0,
+        localSnap.stats.global_downloads || 0
+      ),
+      global_loves: Math.max(mongoSnap.stats.global_loves || 0, localSnap.stats.global_loves || 0),
+      global_ratings: Math.max(
+        mongoSnap.stats.global_ratings || 0,
+        localSnap.stats.global_ratings || 0
+      ),
+      total_users: mergedUsers.length,
+      resetEpoch: Math.max(mongoSnap.stats.resetEpoch || 1, localSnap.stats.resetEpoch || 1),
+      mods: mergedStatsMods,
+      logs: [...localSnap.stats.logs, ...mongoSnap.stats.logs].slice(0, 60),
+      deviceLedger: {
+        visitedDevices: mergedVisited,
+        downloadedByDevice: mergeActionMap(
+          mongoLedger.downloadedByDevice,
+          localLedger.downloadedByDevice
+        ),
+        lovedByDevice: mergeActionMap(mongoLedger.lovedByDevice, localLedger.lovedByDevice),
+        ratedByDevice: mergeActionMap(mongoLedger.ratedByDevice, localLedger.ratedByDevice),
+      },
+    },
+    users: mergedUsers,
+  });
+}
+
+async function syncCredentialsWithMongo(): Promise<void> {
+  if (!mongoCredsColl) return;
+  const existingCreds = await mongoCredsColl.findOne({ _id: 'auth' });
+  const localCreds = loadCredentialsFile();
+  if (!existingCreds && (localCreds.admin || localCreds.owner)) {
+    await mongoCredsColl.updateOne(
+      { _id: 'auth' },
+      { $set: { data: localCreds } },
+      { upsert: true }
+    );
+  } else if (existingCreds?.data) {
+    const mergedCreds: CredentialsFile = {
+      admin: existingCreds.data.admin || localCreds.admin,
+      owner: existingCreds.data.owner || localCreds.owner,
+    };
+    writeJsonAtomic(CREDENTIALS_PATH, mergedCreds);
+    if (
+      (mergedCreds.admin && !existingCreds.data.admin) ||
+      (mergedCreds.owner && !existingCreds.data.owner)
+    ) {
       await mongoCredsColl.updateOne(
         { _id: 'auth' },
-        { $set: { data: localCreds } },
+        { $set: { data: mergedCreds } },
         { upsert: true }
       );
-    } else if (existingCreds?.data) {
-      fs.writeFileSync(CREDENTIALS_PATH, JSON.stringify(existingCreds.data, null, 2));
     }
-
-    dbBackend = 'mongodb';
-    console.log('LMOD-FREE connected to MongoDB Atlas (Render production mode).');
-  } catch (err) {
-    console.warn('MongoDB unavailable, continuing with local JSON store:', err instanceof Error ? err.message : err);
-    dbBackend = 'local';
   }
 }
 
-function saveDb() {
-  fs.writeFileSync(DB_PATH, JSON.stringify(db, null, 2));
-  if (mongoStateColl && dbBackend === 'mongodb') {
-    void mongoStateColl
-      .updateOne({ _id: 'global' }, { $set: { data: db } }, { upsert: true })
-      .catch(() => {});
+async function initMongoIfConfigured(): Promise<boolean> {
+  const uri = process.env.MONGODB_URI?.trim();
+  if (!uri) return false;
+  if (mongoConnectingPromise) return mongoConnectingPromise;
+
+  mongoConnectingPromise = (async () => {
+    try {
+      if (mongoClient) {
+        await mongoClient.close().catch(() => {});
+        mongoClient = null;
+      }
+
+      mongoClient = new MongoClient(uri, {
+        serverSelectionTimeoutMS: 15_000,
+        connectTimeoutMS: 15_000,
+        socketTimeoutMS: 45_000,
+        maxPoolSize: 10,
+        retryWrites: true,
+        retryReads: true,
+      });
+      await mongoClient.connect();
+      mongoDb = mongoClient.db('gm_mod');
+      mongoStateColl = mongoDb.collection<MongoGlobalStateDoc>('lmod_state');
+      mongoModsColl = mongoDb.collection<MongoModDoc>('lmod_mods');
+      mongoUsersColl = mongoDb.collection<MongoUserDoc>('lmod_users');
+      mongoCredsColl = mongoDb.collection<{ _id: string; data: CredentialsFile }>('lmod_creds');
+      mongoGridFs = new GridFSBucket(mongoDb, { bucketName: 'zips' });
+
+      const [existingState, modDocs, userDocs] = await Promise.all([
+        mongoStateColl.findOne({ _id: 'global' }),
+        mongoModsColl.find().sort({ order: 1 }).toArray(),
+        mongoUsersColl.find().sort({ order: 1 }).toArray(),
+      ]);
+
+      let mongoHasAnyState = false;
+      if (existingState?.data || modDocs.length > 0 || userDocs.length > 0) {
+        const legacyMods = Array.isArray(existingState?.data?.mods) ? existingState.data.mods : [];
+        const legacyUsers = Array.isArray(existingState?.data?.users) ? existingState.data.users : [];
+        const resolvedMods = modDocs.length > 0 ? modDocs.map((d) => d.data) : legacyMods;
+        const resolvedUsers = userDocs.length > 0 ? userDocs.map((d) => d.data) : legacyUsers;
+
+        const mongoSnapshot = normalizeDatabase({
+          settings: existingState?.data?.settings || createInitialDatabase().settings,
+          mods: resolvedMods,
+          stats: existingState?.data?.stats || createInitialDatabase().stats,
+          users: resolvedUsers,
+        });
+
+        mongoHasAnyState = hasMeaningfulData(mongoSnapshot) || Boolean(existingState?.data?.settings);
+
+        if (!hasMeaningfulData(mongoSnapshot) && hasMeaningfulData(db)) {
+          // Mongo was empty/default while local/bundled DB already has real mods/stats
+          dirtyState = true;
+          dirtyMods = true;
+          dirtyUsers = true;
+        } else {
+          db =
+            localMutationsBeforeMongo > 0
+              ? mergeLocalMutationsIntoMongoDb(mongoSnapshot, db)
+              : mongoSnapshot;
+          writeLocalDbFiles(db, true);
+
+          // Automatically migrate legacy single-document mods/users into dedicated collections
+          if (modDocs.length === 0 && legacyMods.length > 0) dirtyMods = true;
+          if (userDocs.length === 0 && legacyUsers.length > 0) dirtyUsers = true;
+          if (localMutationsBeforeMongo > 0) {
+            dirtyState = true;
+            dirtyMods = true;
+            dirtyUsers = true;
+          }
+        }
+      }
+
+      if (!mongoHasAnyState) {
+        dirtyState = true;
+        dirtyMods = true;
+        dirtyUsers = true;
+      }
+
+      await syncCredentialsWithMongo();
+
+      dbBackend = 'mongodb';
+      localMutationsBeforeMongo = 0;
+      lastMongoError = null;
+      if (mongoReconnectTimer) {
+        clearInterval(mongoReconnectTimer);
+        mongoReconnectTimer = null;
+      }
+      if (dirtyState || dirtyMods || dirtyUsers) {
+        await flushMongoWrites();
+      } else {
+        lastMongoSyncAt = Date.now();
+      }
+      console.log(
+        `LMOD-FREE connected to MongoDB Atlas (mods=${db.mods.length}, visits=${db.stats.visits}, downloads=${db.stats.global_downloads}).`
+      );
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      lastMongoError = msg;
+      console.warn('MongoDB unavailable, continuing with local JSON store:', msg);
+      dbBackend = 'local';
+      scheduleMongoReconnectLoop();
+      return false;
+    } finally {
+      mongoConnectingPromise = null;
+    }
+  })();
+
+  return mongoConnectingPromise;
+}
+
+function scheduleMongoReconnectLoop(): void {
+  const uri = process.env.MONGODB_URI?.trim();
+  if (!uri || mongoReconnectTimer || dbBackend === 'mongodb') return;
+  mongoReconnectTimer = setInterval(() => {
+    if (dbBackend === 'mongodb') {
+      if (mongoReconnectTimer) {
+        clearInterval(mongoReconnectTimer);
+        mongoReconnectTimer = null;
+      }
+      return;
+    }
+    void initMongoIfConfigured();
+  }, 15_000);
+}
+
+function scheduleMongoRetry(): void {
+  if (mongoRetryTimer) return;
+  mongoRetryTimer = setTimeout(() => {
+    mongoRetryTimer = null;
+    if (dirtyState || dirtyMods || dirtyUsers) {
+      void flushMongoWrites();
+    }
+  }, mongoRetryDelayMs);
+  mongoRetryDelayMs = Math.min(15_000, mongoRetryDelayMs * 2);
+}
+
+async function flushMongoWrites(): Promise<void> {
+  if (mongoFlushPromise) return mongoFlushPromise;
+
+  mongoFlushPromise = (async () => {
+    while (dirtyState || dirtyMods || dirtyUsers) {
+      if (dbBackend !== 'mongodb' || !mongoStateColl || !mongoModsColl || !mongoUsersColl) {
+        const reconnected = await initMongoIfConfigured();
+        if (!reconnected) {
+          scheduleMongoRetry();
+          return;
+        }
+      }
+
+      const syncState = dirtyState;
+      const syncMods = dirtyMods;
+      const syncUsers = dirtyUsers;
+      dirtyState = false;
+      dirtyMods = false;
+      dirtyUsers = false;
+
+      try {
+        if (syncState && mongoStateColl) {
+          await mongoStateColl.updateOne(
+            { _id: 'global' },
+            {
+              $set: {
+                schemaVersion: 2,
+                updatedAt: Date.now(),
+                data: buildCompactStatePayload(db),
+              },
+            },
+            { upsert: true }
+          );
+        }
+
+        if (syncMods && mongoModsColl) {
+          const modsSnapshot = [...db.mods];
+          const modIds = modsSnapshot.map((m) => String(m.id));
+          if (modsSnapshot.length > 0) {
+            await mongoModsColl.bulkWrite(
+              modsSnapshot.map((mod, idx) => ({
+                replaceOne: {
+                  filter: { _id: String(mod.id) },
+                  replacement: { _id: String(mod.id), order: idx, data: mod },
+                  upsert: true,
+                },
+              })),
+              { ordered: false }
+            );
+          }
+          await mongoModsColl.deleteMany(
+            modIds.length > 0 ? { _id: { $nin: modIds } } : {}
+          );
+        }
+
+        if (syncUsers && mongoUsersColl) {
+          const cappedUsers = capUsersForStorage(db.users);
+          db.users = cappedUsers;
+          db.stats.total_users = cappedUsers.length;
+          const userIds = cappedUsers.map((u) => u.id);
+          if (cappedUsers.length > 0) {
+            await mongoUsersColl.bulkWrite(
+              cappedUsers.map((user, idx) => ({
+                replaceOne: {
+                  filter: { _id: user.id },
+                  replacement: { _id: user.id, order: idx, data: user },
+                  upsert: true,
+                },
+              })),
+              { ordered: false }
+            );
+          }
+          await mongoUsersColl.deleteMany(
+            userIds.length > 0 ? { _id: { $nin: userIds } } : {}
+          );
+        }
+
+        lastMongoSyncAt = Date.now();
+        lastMongoError = null;
+        mongoRetryDelayMs = 3000;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        lastMongoError = msg;
+        console.error('MongoDB sync error (will retry):', msg);
+        if (syncState) dirtyState = true;
+        if (syncMods) dirtyMods = true;
+        if (syncUsers) dirtyUsers = true;
+        dbBackend = 'local';
+        scheduleMongoReconnectLoop();
+        scheduleMongoRetry();
+        return;
+      }
+    }
+  })().finally(() => {
+    mongoFlushPromise = null;
+  });
+
+  return mongoFlushPromise;
+}
+
+function saveDb(scopes: { state?: boolean; mods?: boolean; users?: boolean } = {}) {
+  const markAll =
+    scopes.state === undefined && scopes.mods === undefined && scopes.users === undefined;
+  db.users = capUsersForStorage(db.users);
+  db.stats.total_users = db.users.length;
+  writeLocalDbFiles(db, true);
+
+  if (markAll || scopes.state) dirtyState = true;
+  if (markAll || scopes.mods) dirtyMods = true;
+  if (markAll || scopes.users) dirtyUsers = true;
+
+  if (dbBackend !== 'mongodb') {
+    localMutationsBeforeMongo += 1;
+    return;
   }
+
+  void flushMongoWrites();
 }
 
 function loadCredentialsFile(): CredentialsFile {
@@ -288,7 +800,7 @@ function loadCredentialsFile(): CredentialsFile {
       const legacy = JSON.parse(fs.readFileSync(LEGACY_ADMIN_PATH, 'utf-8')) as CredentialRecord;
       if (legacy?.email && legacy?.passwordHash) {
         creds.admin = legacy;
-        fs.writeFileSync(CREDENTIALS_PATH, JSON.stringify(creds, null, 2));
+        writeJsonAtomic(CREDENTIALS_PATH, creds);
       }
     } catch {
       // ignore invalid legacy file
@@ -298,11 +810,13 @@ function loadCredentialsFile(): CredentialsFile {
 }
 
 function saveCredentialsFile(creds: CredentialsFile) {
-  fs.writeFileSync(CREDENTIALS_PATH, JSON.stringify(creds, null, 2));
+  writeJsonAtomic(CREDENTIALS_PATH, creds);
   if (mongoCredsColl && dbBackend === 'mongodb') {
     void mongoCredsColl
       .updateOne({ _id: 'auth' }, { $set: { data: creds } }, { upsert: true })
-      .catch(() => {});
+      .catch((err) => {
+        console.error('Failed to sync credentials to MongoDB:', err instanceof Error ? err.message : err);
+      });
   }
 }
 
@@ -372,6 +886,7 @@ function cleanupUnreferencedZip(storedName: string | undefined) {
   if (stillReferenced) return;
 
   const safeName = path.basename(storedName);
+  evictHotPackage(safeName);
   const resolved = path.resolve(UPLOADS_DIR, safeName);
   if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
     try {
@@ -446,26 +961,178 @@ function requireOwner(req: Request, res: Response, next: NextFunction) {
 }
 
 const pendingGridFsUploads = new Map<string, Promise<void>>();
+const pendingGridFsWarms = new Map<string, Promise<void>>();
 
-function syncZipToGridFsBackground(storedBasename: string, storedPath: string) {
-  if (!mongoGridFs || dbBackend !== 'mongodb') return;
-  const task = new Promise<void>((resolve) => {
+const HOT_PACKAGE_MAX_FILE_BYTES = 16 * 1024 * 1024; // Cache files <= 16 MB in RAM
+const HOT_PACKAGE_MAX_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MB total RAM cache cap
+
+interface HotPackageEntry {
+  buf: Buffer;
+  size: number;
+  lastModified: string;
+  br?: Buffer;
+  gz?: Buffer;
+}
+
+const hotPackageCache = new Map<string, HotPackageEntry>();
+let hotPackageTotalBytes = 0;
+
+function evictHotPackage(safeBasename: string) {
+  const existing = hotPackageCache.get(safeBasename);
+  if (existing) {
+    hotPackageTotalBytes = Math.max(0, hotPackageTotalBytes - existing.size);
+    hotPackageCache.delete(safeBasename);
+  }
+}
+
+function setHotPackage(safeBasename: string, buf: Buffer, mtimeMs = Date.now()) {
+  if (buf.byteLength > HOT_PACKAGE_MAX_FILE_BYTES) return;
+  evictHotPackage(safeBasename);
+  while (
+    hotPackageTotalBytes + buf.byteLength > HOT_PACKAGE_MAX_TOTAL_BYTES &&
+    hotPackageCache.size > 0
+  ) {
+    const oldestKey = hotPackageCache.keys().next().value;
+    if (!oldestKey) break;
+    evictHotPackage(oldestKey);
+  }
+  const entry: HotPackageEntry = {
+    buf,
+    size: buf.byteLength,
+    lastModified: new Date(mtimeMs).toUTCString(),
+  };
+  if (safeBasename.toLowerCase().endsWith('.lua') && buf.byteLength >= 128 && buf.byteLength <= 4 * 1024 * 1024) {
     try {
-      const uploadStream = mongoGridFs!.openUploadStream(storedBasename, {
-        metadata: { contentType: 'application/zip' },
+      entry.br = zlib.brotliCompressSync(buf, {
+        params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 },
       });
-      uploadStream.on('finish', () => resolve());
-      uploadStream.on('error', (err) => {
-        console.warn(`Background GridFS sync error for ${storedBasename}:`, err);
+      entry.gz = zlib.gzipSync(buf, { level: 6 });
+    } catch {
+      // ignore compression error
+    }
+  }
+  hotPackageCache.set(safeBasename, entry);
+  hotPackageTotalBytes += buf.byteLength;
+}
+
+function getHotPackage(safeBasename: string): HotPackageEntry | null {
+  const hit = hotPackageCache.get(safeBasename);
+  if (!hit) return null;
+  // Refresh LRU order
+  hotPackageCache.delete(safeBasename);
+  hotPackageCache.set(safeBasename, hit);
+  return hit;
+}
+
+function warmGridFsToDiskBackground(safeBasename: string, resolvedPath: string): Promise<void> {
+  if (!mongoGridFs || dbBackend !== 'mongodb') return Promise.resolve();
+  if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep)) return Promise.resolve();
+  const existing = pendingGridFsWarms.get(safeBasename);
+  if (existing) return existing;
+  if (fs.existsSync(resolvedPath)) return Promise.resolve();
+
+  const task = new Promise<void>((resolve) => {
+    const tmpPath = `${resolvedPath}.warm`;
+    try {
+      const diskOut = fs.createWriteStream(tmpPath);
+      const gridStream = mongoGridFs!.openDownloadStreamByName(safeBasename);
+      const chunks: Buffer[] = [];
+      let totalMem = 0;
+
+      gridStream.on('data', (chunk: Buffer) => {
+        if (totalMem >= 0 && totalMem + chunk.byteLength <= HOT_PACKAGE_MAX_FILE_BYTES) {
+          chunks.push(chunk);
+          totalMem += chunk.byteLength;
+        } else {
+          totalMem = -1;
+          chunks.length = 0;
+        }
+      });
+      gridStream.on('error', () => {
+        fs.promises.unlink(tmpPath).catch(() => {});
         resolve();
       });
-      fs.createReadStream(storedPath)
-        .on('error', () => resolve())
-        .pipe(uploadStream);
+      diskOut.on('error', () => {
+        fs.promises.unlink(tmpPath).catch(() => {});
+        resolve();
+      });
+      diskOut.on('finish', () => {
+        if (totalMem > 0 && chunks.length > 0) {
+          setHotPackage(safeBasename, Buffer.concat(chunks, totalMem), Date.now());
+        }
+        fs.promises
+          .rename(tmpPath, resolvedPath)
+          .catch(() => {})
+          .finally(() => resolve());
+      });
+      gridStream.pipe(diskOut);
     } catch {
       resolve();
     }
   }).finally(() => {
+    pendingGridFsWarms.delete(safeBasename);
+  });
+
+  pendingGridFsWarms.set(safeBasename, task);
+  return task;
+}
+
+async function warmModPackageIntoRam(safeBasename: string): Promise<void> {
+  if (!safeBasename || getHotPackage(safeBasename)) return;
+  const resolvedPath = path.resolve(UPLOADS_DIR, path.basename(safeBasename));
+  if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep)) return;
+
+  try {
+    const stat = await fs.promises.stat(resolvedPath);
+    if (stat.isFile() && stat.size <= HOT_PACKAGE_MAX_FILE_BYTES) {
+      const buf = await fs.promises.readFile(resolvedPath);
+      setHotPackage(safeBasename, buf, stat.mtimeMs);
+    }
+    return;
+  } catch {
+    // Not on local disk yet; pull once from MongoDB GridFS if available
+  }
+
+  await warmGridFsToDiskBackground(safeBasename, resolvedPath);
+}
+
+async function warmAllPackagesIntoRam(): Promise<void> {
+  let remainingBudget = HOT_PACKAGE_MAX_TOTAL_BYTES;
+  for (const mod of db.mods.slice(0, 12)) {
+    if (!mod.zipFile?.storedName) continue;
+    const size = mod.zipFile.sizeBytes || 0;
+    if (size > 0 && size <= HOT_PACKAGE_MAX_FILE_BYTES && remainingBudget - size >= 0) {
+      remainingBudget -= size;
+      await warmModPackageIntoRam(mod.zipFile.storedName).catch(() => {});
+    }
+  }
+}
+
+function syncZipToGridFsBackground(storedBasename: string, storedPath: string) {
+  if (!mongoGridFs || dbBackend !== 'mongodb') return;
+  const task = (async () => {
+    try {
+      const existing = await mongoGridFs!.find({ filename: storedBasename }).toArray();
+      if (existing.length > 0) {
+        await Promise.all(existing.map((f) => mongoGridFs!.delete(f._id).catch(() => {})));
+      }
+      await new Promise<void>((resolve) => {
+        const uploadStream = mongoGridFs!.openUploadStream(storedBasename, {
+          metadata: { contentType: 'application/zip' },
+        });
+        uploadStream.on('finish', () => resolve());
+        uploadStream.on('error', (err) => {
+          console.warn(`Background GridFS sync error for ${storedBasename}:`, err);
+          resolve();
+        });
+        fs.createReadStream(storedPath)
+          .on('error', () => resolve())
+          .pipe(uploadStream);
+      });
+    } catch (err) {
+      console.warn(`GridFS sync error for ${storedBasename}:`, err);
+    }
+  })().finally(() => {
     pendingGridFsUploads.delete(storedBasename);
   });
   pendingGridFsUploads.set(storedBasename, task);
@@ -481,6 +1148,7 @@ interface ChunkUploadSession {
   chunkSize: number;
   totalChunks: number;
   receivedChunks: Set<number>;
+  fileHandle?: fs.promises.FileHandle;
   sha256?: string;
   createdAt: number;
   updatedAt: number;
@@ -494,6 +1162,10 @@ function cleanupStaleChunkSessions() {
   for (const [id, session] of chunkUploadSessions.entries()) {
     if (session.updatedAt < cutoff) {
       chunkUploadSessions.delete(id);
+      if (session.fileHandle) {
+        void session.fileHandle.close().catch(() => {});
+        session.fileHandle = undefined;
+      }
       if (fs.existsSync(session.partPath)) {
         try {
           fs.unlinkSync(session.partPath);
@@ -524,14 +1196,36 @@ const uploadZipMiddleware = multer({
   },
   fileFilter: (_req, file, cb) => {
     const lower = file.originalname.toLowerCase();
+    const isZip = lower.endsWith('.zip');
+    const isApk = lower.endsWith('.apk');
+    const isLua = lower.endsWith('.lua');
     const allowedMimes = [
       'application/zip',
       'application/x-zip-compressed',
       'application/octet-stream',
       'multipart/x-zip',
+      'application/vnd.android.package-archive',
+      'text/plain',
+      'application/x-lua',
     ];
-    if (!lower.endsWith('.zip') && !allowedMimes.includes(file.mimetype)) {
-      cb(new Error('Only .zip files are allowed.'));
+    if (!isZip && !isApk && !isLua && !allowedMimes.includes(file.mimetype)) {
+      cb(new Error('Only .zip, .apk, and .lua files are allowed.'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+const uploadVideoMiddleware = multer({
+  storage: uploadStorage,
+  limits: {
+    fileSize: 100 * 1024 * 1024,
+    files: 1,
+  },
+  fileFilter: (_req, file, cb) => {
+    const lower = file.originalname.toLowerCase();
+    if (!lower.endsWith('.mp4') && !lower.endsWith('.webm') && !lower.endsWith('.mov')) {
+      cb(new Error('Only video files (.mp4, .webm, .mov) are allowed.'));
       return;
     }
     cb(null, true);
@@ -632,6 +1326,21 @@ function collectRenderProjectEntries(): ZipBuildEntry[] {
   walkDir(path.resolve(ROOT_DIR, 'src'), 'src', new Set());
   walkDir(path.resolve(ROOT_DIR, 'public'), 'public', new Set(['public/assets/aistudio']));
 
+  // Include current data/db.json snapshot as initial seed for Render deploys (no credentials included)
+  if (fs.existsSync(DB_PATH)) {
+    try {
+      const dbStat = fs.statSync(DB_PATH);
+      if (dbStat.isFile() && dbStat.size <= 10 * 1024 * 1024) {
+        entries.push({
+          name: 'data/db.json',
+          data: new Uint8Array(fs.readFileSync(DB_PATH)),
+        });
+      }
+    } catch {
+      // ignore snapshot read error
+    }
+  }
+
   return entries;
 }
 
@@ -646,10 +1355,16 @@ async function startServer() {
   // Health Check (Render / Cloud Run ready)
   // ==========================================
   app.get('/api/health', (_req, res) => {
+    const mongoConfigured = Boolean(process.env.MONGODB_URI?.trim());
     res.json({
       ok: true,
       service: 'lmod-free',
       db: dbBackend,
+      mongoConfigured,
+      persistentStorage: dbBackend === 'mongodb' || HAS_PERSISTENT_DISK,
+      dataDir: DATA_DIR,
+      lastMongoError,
+      lastMongoSyncAt,
       uptimeSec: Math.round(process.uptime()),
     });
   });
@@ -922,6 +1637,11 @@ async function startServer() {
   // ==========================================
   // .zip Upload (Fast Raw, Parallel Chunked & Multipart) & Streaming Download
   // ==========================================
+  function isAllowedPackageFile(name: string): boolean {
+    const lower = name.toLowerCase();
+    return lower.endsWith('.zip') || lower.endsWith('.apk') || lower.endsWith('.lua');
+  }
+
   function finalizeZipFileOnDisk(
     storedBasename: string,
     storedPath: string,
@@ -929,19 +1649,56 @@ async function startServer() {
     sizeBytes: number,
     sha256?: string
   ): { ok: true; zipFile: ZipPackageMeta } | { ok: false; status: number; error: string } {
-    const inspection = inspectZipFileOnDisk(storedPath, sizeBytes);
-    if (!inspection.validMagic) {
-      if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
-      return {
-        ok: false,
-        status: 400,
-        error: 'Invalid file signature. File must be a genuine .zip archive.',
-      };
-    }
+    const ext = getPackageExtension(safeOriginalName);
+    let entryCount = 1;
+    let entriesPreview: string[] = [safeOriginalName];
 
-    if (!inspection.validArchive) {
-      if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
-      return { ok: false, status: 400, error: 'Corrupted or incomplete .zip archive.' };
+    if (ext === '.lua') {
+      if (!fs.existsSync(storedPath) || sizeBytes < 1) {
+        if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
+        return { ok: false, status: 400, error: 'Uploaded .lua script is empty.' };
+      }
+      try {
+        const sample = fs.readFileSync(storedPath, 'utf8').slice(0, 64 * 1024);
+        const lines = sample.split(/\r?\n/).filter((l) => l.trim().length > 0);
+        entryCount = Math.max(1, lines.length);
+        entriesPreview = [safeOriginalName, `${entryCount} script lines`];
+      } catch {
+        entryCount = 1;
+        entriesPreview = [safeOriginalName];
+      }
+    } else if (ext === '.apk') {
+      const inspection = inspectZipFileOnDisk(storedPath, sizeBytes);
+      if (!inspection.validMagic) {
+        if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
+        return {
+          ok: false,
+          status: 400,
+          error: 'Invalid file signature. File must be a genuine .apk package.',
+        };
+      }
+      entryCount = inspection.entryCount > 0 ? inspection.entryCount : 1;
+      entriesPreview =
+        inspection.entriesPreview.length > 0
+          ? inspection.entriesPreview
+          : ['AndroidManifest.xml', 'classes.dex'];
+    } else {
+      const inspection = inspectZipFileOnDisk(storedPath, sizeBytes);
+      if (!inspection.validMagic) {
+        if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
+        return {
+          ok: false,
+          status: 400,
+          error: 'Invalid file signature. File must be a genuine .zip archive.',
+        };
+      }
+
+      if (!inspection.validArchive) {
+        if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
+        return { ok: false, status: 400, error: 'Corrupted or incomplete .zip archive.' };
+      }
+      entryCount = inspection.entryCount;
+      entriesPreview = inspection.entriesPreview;
     }
 
     // Stream to MongoDB GridFS in background so upload finishes immediately at wire speed
@@ -957,25 +1714,25 @@ async function startServer() {
       originalName: safeOriginalName,
       sizeBytes,
       sizeFormatted: formatFileSize(sizeBytes),
-      entryCount: inspection.entryCount,
-      entriesPreview: inspection.entriesPreview,
+      entryCount,
+      entriesPreview,
       uploadedAt: Date.now(),
       ...(cleanSha ? { sha256: cleanSha } : {}),
     };
 
-    pushLog('upload', `Uploaded .zip package: ${safeOriginalName} (${meta.sizeFormatted})`);
+    pushLog('upload', `Uploaded ${ext} package: ${safeOriginalName} (${meta.sizeFormatted})`);
     saveDb();
     return { ok: true, zipFile: meta };
   }
 
-  // Fast 1-shot raw binary upload (<= 16 MB) — zero multipart boundary overhead
+  // Fast 1-shot raw binary upload (<= 16 MB) — zero multipart boundary overhead & 0ms pre-hash
   app.post(
     '/api/upload-zip/raw',
     requireAdmin,
-    express.raw({ type: 'application/octet-stream', limit: '16mb' }),
+    express.raw({ type: 'application/octet-stream', limit: '20mb' }),
     async (req, res) => {
       if (!Buffer.isBuffer(req.body)) {
-        res.status(400).json({ error: 'Raw binary .zip body is required.' });
+        res.status(400).json({ error: 'Raw binary package body is required.' });
         return;
       }
 
@@ -988,21 +1745,23 @@ async function startServer() {
         decodedName = rawHeaderName;
       }
 
-      if (!decodedName.toLowerCase().endsWith('.zip')) {
-        res.status(400).json({ error: 'Only .zip files are allowed.' });
+      if (!isAllowedPackageFile(decodedName)) {
+        res.status(400).json({ error: 'Only .zip, .apk, and .lua files are allowed.' });
         return;
       }
 
+      const ext = getPackageExtension(decodedName);
+      const minBytes = ext === '.lua' ? 1 : 22;
       const sizeBytes = req.body.length;
-      if (sizeBytes < 22 || sizeBytes > 16 * 1024 * 1024) {
-        res.status(400).json({ error: 'Invalid .zip size for fast single-shot upload.' });
+      if (sizeBytes < minBytes || sizeBytes > 16 * 1024 * 1024) {
+        res.status(400).json({ error: `Invalid ${ext} size for fast single-shot upload.` });
         return;
       }
 
-      if (!isZipMagicBytes(req.body.subarray(0, 4))) {
+      if (ext !== '.lua' && !isZipMagicBytes(req.body.subarray(0, 4))) {
         res
           .status(400)
-          .json({ error: 'Invalid file signature. File must be a genuine .zip archive.' });
+          .json({ error: `Invalid file signature. File must be a genuine ${ext} package.` });
         return;
       }
 
@@ -1016,28 +1775,36 @@ async function startServer() {
 
       try {
         await fs.promises.writeFile(storedPath, req.body);
-        const shaHeader =
-          typeof req.headers['x-file-sha256'] === 'string' ? req.headers['x-file-sha256'] : undefined;
+        const headerSha =
+          typeof req.headers['x-file-sha256'] === 'string' ? req.headers['x-file-sha256'] : '';
+        const resolvedSha =
+          headerSha ||
+          crypto
+            .createHash('sha256')
+            .update(req.body.subarray(0, 4 * 1024 * 1024))
+            .digest('hex');
+
         const result = finalizeZipFileOnDisk(
           storedBasename,
           storedPath,
           safeOriginalName,
           sizeBytes,
-          shaHeader
+          resolvedSha
         );
         if (!result.ok) {
           res.status(result.status).json({ error: result.error });
           return;
         }
+        setHotPackage(storedBasename, Buffer.from(req.body), Date.now());
         res.json({ ok: true, zipFile: result.zipFile });
       } catch {
         if (fs.existsSync(storedPath)) fs.unlinkSync(storedPath);
-        res.status(500).json({ error: 'Failed to save uploaded .zip archive.' });
+        res.status(500).json({ error: `Failed to save uploaded ${ext} file.` });
       }
     }
   );
 
-  // Parallel chunked upload: Step 1 — Initialize upload session
+  // Parallel chunked upload: Step 1 — Initialize upload session with persistent file handle
   app.post('/api/upload-zip/init', requireAdmin, async (req, res) => {
     cleanupStaleChunkSessions();
     const rawName = typeof req.body?.filename === 'string' ? req.body.filename : '';
@@ -1045,18 +1812,20 @@ async function startServer() {
     const requestedChunk = Number(req.body?.chunkSize);
     const sha256 = typeof req.body?.sha256 === 'string' ? req.body.sha256 : undefined;
 
-    if (!rawName || !rawName.toLowerCase().endsWith('.zip')) {
-      res.status(400).json({ error: 'Only .zip files are allowed.' });
+    if (!rawName || !isAllowedPackageFile(rawName)) {
+      res.status(400).json({ error: 'Only .zip, .apk, and .lua files are allowed.' });
       return;
     }
-    if (!Number.isFinite(sizeBytes) || sizeBytes < 22 || sizeBytes > MAX_ZIP_UPLOAD_BYTES) {
-      res.status(400).json({ error: 'Archive size must be between 22 B and 1 GB.' });
+    const ext = getPackageExtension(rawName);
+    const minBytes = ext === '.lua' ? 1 : 22;
+    if (!Number.isFinite(sizeBytes) || sizeBytes < minBytes || sizeBytes > MAX_ZIP_UPLOAD_BYTES) {
+      res.status(400).json({ error: `File size must be between ${minBytes} B and 1 GB.` });
       return;
     }
 
     const chunkSize = Number.isFinite(requestedChunk)
-      ? Math.max(512 * 1024, Math.min(Math.floor(requestedChunk), 8 * 1024 * 1024))
-      : 4 * 1024 * 1024;
+      ? Math.max(512 * 1024, Math.min(Math.floor(requestedChunk), 16 * 1024 * 1024))
+      : 8 * 1024 * 1024;
     const totalChunks = Math.ceil(sizeBytes / chunkSize);
 
     const safeOriginalName = sanitizeZipFilename(rawName);
@@ -1074,8 +1843,7 @@ async function startServer() {
     }
 
     try {
-      const fh = await fs.promises.open(partPath, 'w');
-      await fh.close();
+      const fh = await fs.promises.open(partPath, 'w+');
 
       chunkUploadSessions.set(uploadId, {
         uploadId,
@@ -1087,6 +1855,7 @@ async function startServer() {
         chunkSize,
         totalChunks,
         receivedChunks: new Set<number>(),
+        fileHandle: fh,
         sha256,
         createdAt: Date.now(),
         updatedAt: Date.now(),
@@ -1094,15 +1863,15 @@ async function startServer() {
 
       res.json({ ok: true, uploadId, chunkSize, totalChunks });
     } catch {
-      res.status(500).json({ error: 'Failed to initialize .zip upload session.' });
+      res.status(500).json({ error: 'Failed to initialize package upload session.' });
     }
   });
 
-  // Parallel chunked upload: Step 2 — Write raw binary chunk at exact byte offset
+  // Parallel chunked upload: Step 2 — Write raw binary chunk directly via open pwrite handle
   app.post(
     '/api/upload-zip/chunk/:uploadId/:index',
     requireAdmin,
-    express.raw({ type: 'application/octet-stream', limit: '10mb' }),
+    express.raw({ type: 'application/octet-stream', limit: '20mb' }),
     async (req, res) => {
       const uploadId = String(req.params.uploadId || '');
       const index = Number(req.params.index);
@@ -1130,21 +1899,30 @@ async function startServer() {
         return;
       }
 
-      if (index === 0 && !isZipMagicBytes(req.body.subarray(0, 4))) {
+      const chunkExt = getPackageExtension(session.originalName);
+      if (index === 0 && chunkExt !== '.lua' && !isZipMagicBytes(req.body.subarray(0, 4))) {
         chunkUploadSessions.delete(uploadId);
+        if (session.fileHandle) {
+          await session.fileHandle.close().catch(() => {});
+          session.fileHandle = undefined;
+        }
         if (fs.existsSync(session.partPath)) fs.unlinkSync(session.partPath);
         res
           .status(400)
-          .json({ error: 'Invalid file signature. File must be a genuine .zip archive.' });
+          .json({ error: `Invalid file signature. File must be a genuine ${chunkExt} package.` });
         return;
       }
 
       try {
-        const fh = await fs.promises.open(session.partPath, 'r+');
-        try {
-          await fh.write(req.body, 0, req.body.length, expectedOffset);
-        } finally {
-          await fh.close();
+        if (session.fileHandle) {
+          await session.fileHandle.write(req.body, 0, req.body.length, expectedOffset);
+        } else {
+          const fh = await fs.promises.open(session.partPath, 'r+');
+          try {
+            await fh.write(req.body, 0, req.body.length, expectedOffset);
+          } finally {
+            await fh.close();
+          }
         }
         session.receivedChunks.add(index);
         session.updatedAt = Date.now();
@@ -1179,10 +1957,15 @@ async function startServer() {
     chunkUploadSessions.delete(uploadId);
 
     try {
+      if (session.fileHandle) {
+        await session.fileHandle.close().catch(() => {});
+        session.fileHandle = undefined;
+      }
+
       const stat = await fs.promises.stat(session.partPath);
       if (stat.size !== session.sizeBytes) {
         await fs.promises.unlink(session.partPath).catch(() => {});
-        res.status(400).json({ error: 'Assembled .zip file size mismatch.' });
+        res.status(400).json({ error: 'Assembled package file size mismatch.' });
         return;
       }
 
@@ -1205,7 +1988,7 @@ async function startServer() {
     } catch {
       if (fs.existsSync(session.partPath)) fs.unlinkSync(session.partPath);
       if (fs.existsSync(session.finalPath)) fs.unlinkSync(session.finalPath);
-      res.status(500).json({ error: 'Failed to finalize uploaded .zip archive.' });
+      res.status(500).json({ error: 'Failed to finalize uploaded package archive.' });
     }
   });
 
@@ -1214,6 +1997,10 @@ async function startServer() {
     const session = chunkUploadSessions.get(uploadId);
     if (session) {
       chunkUploadSessions.delete(uploadId);
+      if (session.fileHandle) {
+        void session.fileHandle.close().catch(() => {});
+        session.fileHandle = undefined;
+      }
       if (fs.existsSync(session.partPath)) {
         try {
           fs.unlinkSync(session.partPath);
@@ -1223,6 +2010,16 @@ async function startServer() {
       }
     }
     res.json({ ok: true });
+  });
+
+  app.post('/api/upload-video', requireAdmin, uploadVideoMiddleware.single('videoFile'), (req, res) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'No video file provided.' });
+      return;
+    }
+    const videoUrl = `/uploads/${file.filename}`;
+    res.json({ ok: true, videoUrl });
   });
 
   // Backward-compatible multipart .zip upload (also non-blocking GridFS sync)
@@ -1267,6 +2064,15 @@ async function startServer() {
     });
   });
 
+  app.post('/api/mods/:id/warm', (req, res) => {
+    const modId = Number(req.params.id);
+    const mod = db.mods.find((m) => m.id === modId);
+    if (mod?.zipFile?.storedName) {
+      void warmModPackageIntoRam(mod.zipFile.storedName).catch(() => {});
+    }
+    res.json({ ok: true });
+  });
+
   app.get('/api/mods/:id/download', async (req, res) => {
     if (!db.settings.downloadsEnabled) {
       res.status(403).json({ error: 'Downloads are temporarily disabled by Owner.' });
@@ -1284,13 +2090,169 @@ async function startServer() {
       const safeBasename = path.basename(mod.zipFile.storedName);
       const resolvedPath = path.resolve(UPLOADS_DIR, safeBasename);
       const downloadFilename = sanitizeZipFilename(mod.zipFile.originalName || `${mod.title}.zip`);
+      const ext = getPackageExtension(downloadFilename);
+      const mimeType =
+        ext === '.apk'
+          ? 'application/vnd.android.package-archive'
+          : ext === '.lua'
+          ? 'text/x-lua; charset=utf-8'
+          : 'application/zip';
 
-      if (resolvedPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolvedPath)) {
-        res.setHeader('Content-Type', 'application/zip');
-        res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
+      req.socket?.setNoDelay(true);
+
+      const applyDownloadHeaders = (totalLen: number, lastModifiedStr?: string) => {
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+        res.setHeader(
+          'Content-Disposition',
+          `attachment; filename="${downloadFilename}"; filename*=UTF-8''${encodeURIComponent(downloadFilename)}`
+        );
         res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.sendFile(resolvedPath);
+        res.setHeader('ETag', `"${safeBasename}-${totalLen}"`);
+        if (lastModifiedStr) {
+          res.setHeader('Last-Modified', lastModifiedStr);
+        }
+      };
+
+      const isHeadRequest = req.method === 'HEAD';
+
+      const parseValidRange = (totalLen: number, etagValue: string): { start: number; end: number } | null => {
+        if (totalLen <= 0) return null;
+        const ifRange = typeof req.headers['if-range'] === 'string' ? req.headers['if-range'].trim() : '';
+        if (ifRange && ifRange !== etagValue) {
+          return null;
+        }
+        const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : '';
+        const rangeMatch = rangeHeader.match(/^bytes=(\d+)-(\d*)$/);
+        if (!rangeMatch) return null;
+        const start = Math.min(totalLen - 1, Number(rangeMatch[1]));
+        const end = rangeMatch[2] ? Math.min(totalLen - 1, Number(rangeMatch[2])) : totalLen - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end) return null;
+        return { start, end };
+      };
+
+      const sendHotEntryFast = (entry: HotPackageEntry) => {
+        const totalLen = entry.size;
+        const etagValue = `"${safeBasename}-${totalLen}"`;
+        applyDownloadHeaders(totalLen, entry.lastModified);
+        const range = parseValidRange(totalLen, etagValue);
+
+        if (range) {
+          const slice = entry.buf.subarray(range.start, range.end + 1);
+          res.status(206);
+          res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${totalLen}`);
+          res.setHeader('Content-Length', String(slice.byteLength));
+          res.flushHeaders();
+          if (isHeadRequest) {
+            res.end();
+            return;
+          }
+          res.end(slice);
+          return;
+        }
+
+        // Compress text .lua payloads transparently over slow connections on full 200 downloads
+        const acceptEncoding = typeof req.headers['accept-encoding'] === 'string' ? req.headers['accept-encoding'] : '';
+        if (!isHeadRequest && entry.br && /\bbr\b/i.test(acceptEncoding)) {
+          res.setHeader('Content-Encoding', 'br');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Length', String(entry.br.byteLength));
+          res.flushHeaders();
+          res.end(entry.br);
+          return;
+        }
+        if (!isHeadRequest && entry.gz && /\bgzip\b/i.test(acceptEncoding)) {
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.setHeader('Content-Length', String(entry.gz.byteLength));
+          res.flushHeaders();
+          res.end(entry.gz);
+          return;
+        }
+
+        res.setHeader('Content-Length', String(totalLen));
+        res.flushHeaders();
+        if (isHeadRequest) {
+          res.end();
+          return;
+        }
+        res.end(entry.buf);
+      };
+
+      const hotEntry = getHotPackage(safeBasename);
+      if (hotEntry) {
+        sendHotEntryFast(hotEntry);
         return;
+      }
+
+      if (resolvedPath.startsWith(UPLOADS_DIR + path.sep)) {
+        try {
+          const stat = await fs.promises.stat(resolvedPath);
+          if (stat.isFile()) {
+            const totalLen = stat.size;
+            const lastMod = stat.mtime.toUTCString();
+            const etagValue = `"${safeBasename}-${totalLen}"`;
+
+            if (!isHeadRequest && totalLen <= HOT_PACKAGE_MAX_FILE_BYTES) {
+              const buf = await fs.promises.readFile(resolvedPath);
+              setHotPackage(safeBasename, buf, stat.mtimeMs);
+              const freshEntry = getHotPackage(safeBasename);
+              if (freshEntry) {
+                sendHotEntryFast(freshEntry);
+                return;
+              }
+            }
+
+            applyDownloadHeaders(totalLen, lastMod);
+            const range = parseValidRange(totalLen, etagValue);
+
+            if (range) {
+              res.status(206);
+              res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${totalLen}`);
+              res.setHeader('Content-Length', String(range.end - range.start + 1));
+              res.flushHeaders();
+              if (isHeadRequest) {
+                res.end();
+                return;
+              }
+              const stream = fs.createReadStream(resolvedPath, {
+                start: range.start,
+                end: range.end,
+                highWaterMark: 2 * 1024 * 1024,
+              });
+              stream.on('error', () => {
+                if (!res.headersSent) res.status(500).end();
+                else res.destroy();
+              });
+              res.on('close', () => stream.destroy());
+              stream.pipe(res);
+              return;
+            }
+
+            res.setHeader('Content-Length', String(totalLen));
+            res.flushHeaders();
+            if (isHeadRequest) {
+              res.end();
+              return;
+            }
+            const fullStream = fs.createReadStream(resolvedPath, {
+              highWaterMark: 2 * 1024 * 1024,
+            });
+            fullStream.on('error', () => {
+              if (!res.headersSent) res.status(500).end();
+              else res.destroy();
+            });
+            res.on('close', () => fullStream.destroy());
+            fullStream.pipe(res);
+            return;
+          }
+        } catch {
+          // file not present on local disk yet; fall through to GridFS restore
+        }
       }
 
       const pendingSync = pendingGridFsUploads.get(safeBasename);
@@ -1302,15 +2264,113 @@ async function startServer() {
       if (mongoGridFs && dbBackend === 'mongodb') {
         const files = await mongoGridFs.find({ filename: safeBasename }).limit(1).toArray();
         if (files.length > 0) {
-          res.setHeader('Content-Type', 'application/zip');
-          res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
-          res.setHeader('X-Content-Type-Options', 'nosniff');
-          mongoGridFs.openDownloadStreamByName(safeBasename).pipe(res);
+          const totalLen = typeof files[0].length === 'number' ? files[0].length : 0;
+          const etagValue = `"${safeBasename}-${totalLen}"`;
+          const lastMod =
+            files[0].uploadDate instanceof Date ? files[0].uploadDate.toUTCString() : undefined;
+          applyDownloadHeaders(totalLen, lastMod);
+
+          const range = parseValidRange(totalLen, etagValue);
+
+          if (range) {
+            // Warm local disk cache in background ONLY for ranged requests (Chrome resume/segments)
+            void warmGridFsToDiskBackground(safeBasename, resolvedPath);
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${totalLen}`);
+            res.setHeader('Content-Length', String(range.end - range.start + 1));
+            res.flushHeaders();
+            if (isHeadRequest) {
+              res.end();
+              return;
+            }
+            mongoGridFs
+              .openDownloadStreamByName(safeBasename, { start: range.start, end: range.end + 1 })
+              .pipe(res);
+            return;
+          }
+
+          if (totalLen > 0) {
+            res.setHeader('Content-Length', String(totalLen));
+          }
+          res.flushHeaders();
+          if (isHeadRequest) {
+            res.end();
+            return;
+          }
+
+          // Single-stream Tee: stream to browser AND concurrently warm disk + RAM from the SAME Atlas stream
+          const gridStream = mongoGridFs.openDownloadStreamByName(safeBasename);
+          const canWarmDisk =
+            resolvedPath.startsWith(UPLOADS_DIR + path.sep) &&
+            !pendingGridFsWarms.has(safeBasename);
+          const tmpPath = `${resolvedPath}.warm`;
+          const diskOut = canWarmDisk ? fs.createWriteStream(tmpPath) : null;
+          const ramChunks: Buffer[] = [];
+          let ramBytes = 0;
+          let streamFailed = false;
+
+          res.on('drain', () => {
+            if (!streamFailed) gridStream.resume();
+          });
+
+          gridStream.on('data', (chunk: Buffer) => {
+            const ok = res.write(chunk);
+            if (!ok) {
+              gridStream.pause();
+            }
+            if (diskOut && !diskOut.destroyed) {
+              diskOut.write(chunk);
+            }
+            if (ramBytes >= 0 && ramBytes + chunk.byteLength <= HOT_PACKAGE_MAX_FILE_BYTES) {
+              ramChunks.push(chunk);
+              ramBytes += chunk.byteLength;
+            } else {
+              ramBytes = -1;
+              ramChunks.length = 0;
+            }
+          });
+
+          gridStream.on('end', () => {
+            if (!res.writableEnded) res.end();
+            if (!streamFailed && ramBytes > 0 && ramChunks.length > 0) {
+              setHotPackage(safeBasename, Buffer.concat(ramChunks, ramBytes), Date.now());
+            }
+            if (diskOut) {
+              diskOut.end(() => {
+                if (!streamFailed) {
+                  fs.promises.rename(tmpPath, resolvedPath).catch(() => {});
+                } else {
+                  fs.promises.unlink(tmpPath).catch(() => {});
+                }
+              });
+            }
+          });
+
+          gridStream.on('error', () => {
+            streamFailed = true;
+            if (diskOut) {
+              diskOut.destroy();
+              fs.promises.unlink(tmpPath).catch(() => {});
+            }
+            if (!res.headersSent) res.status(500).end();
+            else res.destroy();
+          });
+
+          res.on('close', () => {
+            if (!res.writableEnded) {
+              streamFailed = true;
+              gridStream.destroy();
+              if (diskOut) {
+                diskOut.destroy();
+                fs.promises.unlink(tmpPath).catch(() => {});
+              }
+            }
+          });
           return;
         }
       }
 
-      res.status(404).json({ error: 'Uploaded .zip package was not found on server.' });
+      res.status(404).json({ error: `Uploaded ${ext} package was not found on server.` });
       return;
     }
 
@@ -1466,7 +2526,7 @@ async function startServer() {
   });
 
   // ==========================================
-  // Owner-Only Render Project .zip Bundle Export
+  // Owner-Only Render Project .zip Bundle & JSON Backup / Restore
   // ==========================================
   app.get('/api/owner/export-render-zip', requireOwner, (_req, res) => {
     try {
@@ -1481,47 +2541,242 @@ async function startServer() {
     }
   });
 
+  app.get('/api/owner/backup', requireOwner, (_req, res) => {
+    const filename = `lmod-free-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(
+      JSON.stringify(
+        {
+          exportedAt: Date.now(),
+          schemaVersion: 2,
+          data: db,
+        },
+        null,
+        2
+      )
+    );
+  });
+
+  app.post('/api/owner/restore', requireOwner, async (req, res) => {
+    const rawCandidate =
+      req.body && typeof req.body === 'object' && 'data' in req.body
+        ? (req.body as { data?: unknown }).data
+        : req.body;
+
+    if (!rawCandidate || typeof rawCandidate !== 'object') {
+      res.status(400).json({ error: 'Invalid backup JSON structure.' });
+      return;
+    }
+
+    const candidate = rawCandidate as Partial<DatabaseSchema>;
+    if (!Array.isArray(candidate.mods) && !candidate.stats && !candidate.settings) {
+      res.status(400).json({ error: 'Backup JSON does not contain LMOD-FREE store data.' });
+      return;
+    }
+
+    db = normalizeDatabase({
+      settings: (candidate.settings || db.settings) as SiteSettings,
+      mods: Array.isArray(candidate.mods) ? candidate.mods : db.mods,
+      stats: (candidate.stats || db.stats) as StatsData,
+      users: Array.isArray(candidate.users) ? candidate.users : db.users,
+    });
+
+    pushLog('upload', `Owner restored store backup (${db.mods.length} mods)`);
+    saveDb();
+    if (dbBackend === 'mongodb') {
+      await flushMongoWrites();
+    }
+
+    res.json({
+      ok: true,
+      modsCount: db.mods.length,
+      visits: db.stats.visits,
+      downloads: db.stats.global_downloads,
+    });
+  });
+
   // ==========================================
   // Device Auth, Users (Owner Block/Delete) & Stats
   // ==========================================
-  app.post('/api/auth-device', (req, res) => {
+  const geoCountryCache = new Map<string, string>();
+
+  function extractClientIp(req: Request): string {
+    const cfIp = typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'] : '';
+    const forwarded =
+      typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0]
+        : '';
+    const realIp = typeof req.headers['x-real-ip'] === 'string' ? req.headers['x-real-ip'] : '';
+    const raw = (cfIp || forwarded || realIp || req.ip || '').trim();
+    return raw.replace(/^::ffff:/i, '');
+  }
+
+  function isPrivateOrLoopbackIp(ip: string): boolean {
+    if (!ip) return true;
+    if (ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return true;
+    if (ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true;
+    if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(ip)) return true;
+    if (ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80')) return true;
+    return false;
+  }
+
+  async function resolveRealCountry(req: Request, clientHintCountry?: string): Promise<string> {
+    const headerCandidates = [
+      req.headers['cf-ipcountry'],
+      req.headers['x-vercel-ip-country'],
+      req.headers['x-appengine-country'],
+      req.headers['x-country-code'],
+      req.headers['x-geo-country'],
+    ];
+    for (const h of headerCandidates) {
+      if (typeof h === 'string') {
+        const code = h.trim().toUpperCase();
+        if (/^[A-Z]{2}$/.test(code) && code !== 'XX' && code !== 'T1' && code !== 'ZZ') {
+          return code;
+        }
+      }
+    }
+
+    const ip = extractClientIp(req);
+    if (ip && !isPrivateOrLoopbackIp(ip)) {
+      const cached = geoCountryCache.get(ip);
+      if (cached) return cached;
+      try {
+        const resp = await fetch(`https://api.country.is/${encodeURIComponent(ip)}`, {
+          signal: AbortSignal.timeout(1400),
+        });
+        if (resp.ok) {
+          const data = (await resp.json()) as { country?: string };
+          const code = typeof data?.country === 'string' ? data.country.trim().toUpperCase() : '';
+          if (/^[A-Z]{2}$/.test(code)) {
+            geoCountryCache.set(ip, code);
+            return code;
+          }
+        }
+      } catch {
+        // fallback cleanly to client timezone hint
+      }
+    }
+
+    const hint = (clientHintCountry || '').trim().toUpperCase();
+    if (/^[A-Z]{2}$/.test(hint) && hint !== 'UN') {
+      return hint;
+    }
+    return 'UN';
+  }
+
+  app.get('/api/geo', async (req, res) => {
+    const country = await resolveRealCountry(req);
+    res.json({ country });
+  });
+
+  app.post('/api/auth-device', async (req, res) => {
     const deviceId =
       typeof req.body?.deviceId === 'string'
         ? req.body.deviceId.slice(0, 128)
         : `dev-${Date.now()}`;
-    const country = typeof req.body?.country === 'string' ? req.body.country.slice(0, 4) : 'UN';
+    const rawCountryHint =
+      typeof req.body?.country === 'string' ? req.body.country.slice(0, 4).toUpperCase() : '';
     const device =
       typeof req.body?.device === 'string' ? req.body.device.slice(0, 80) : 'Desktop PC';
     const version =
       typeof req.body?.version === 'string' ? req.body.version.slice(0, 60) : 'Unknown OS';
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const isOwnerReq = Boolean(req.body?.isOwner);
 
-    let user = db.users.find((u) => u.deviceId === deviceId);
-    if (user && user.isBlocked) {
-      res.status(403).json({ blocked: true, error: 'Your device has been blocked by Owner.' });
-      return;
-    }
+    const isOwnerTarget =
+      isOwnerReq ||
+      isOwnerDevice({ name: rawName, device, version, deviceId, isOwner: isOwnerReq });
 
-    if (!user) {
-      user = {
-        id: crypto.randomUUID(),
-        deviceId,
-        name: `Guest-${deviceId.slice(0, 5)}`,
-        country,
-        device,
-        version,
-        online: true,
-        isBlocked: false,
-        lastSeen: Date.now(),
-      };
-      db.users.unshift(user);
-      db.stats.total_users = db.users.length;
+    const resolvedCountry = await resolveRealCountry(
+      req,
+      rawCountryHint || (isOwnerTarget ? 'KH' : '')
+    );
+    const country =
+      resolvedCountry !== 'UN'
+        ? resolvedCountry
+        : isOwnerTarget
+        ? 'KH'
+        : rawCountryHint || 'UN';
+
+    let user = db.users.find((u) => u.deviceId === deviceId || (isOwnerTarget && isOwnerDevice(u)));
+
+    if (isOwnerTarget) {
+      const normalizedOwnerVersion =
+        version && !version.startsWith('Android 10') && version !== 'Unknown OS'
+          ? version
+          : 'Android 12 (MIUI V14.0.6.0.SJECNXM)';
+      if (user) {
+        user.name = 'Owner';
+        user.isOwner = true;
+        user.isBlocked = false;
+        user.country = country !== 'UN' ? country : user.country || 'KH';
+        user.device = device || user.device;
+        user.version = normalizedOwnerVersion;
+        user.online = true;
+        user.lastSeen = Date.now();
+      } else {
+        user = {
+          id: crypto.randomUUID(),
+          deviceId,
+          name: 'Owner',
+          country: country !== 'UN' ? country : 'KH',
+          device,
+          version: normalizedOwnerVersion,
+          online: true,
+          isBlocked: false,
+          lastSeen: Date.now(),
+          isOwner: true,
+        };
+        db.users.unshift(user);
+        db.stats.total_users = db.users.length;
+      }
     } else {
-      user.country = country || user.country;
-      user.device = device || user.device;
-      user.version = version || user.version;
-      user.online = true;
-      user.lastSeen = Date.now();
+      if (user && user.isBlocked) {
+        res.status(403).json({ blocked: true, error: 'Your device has been blocked by Owner.' });
+        return;
+      }
+
+      if (!user) {
+        user = {
+          id: crypto.randomUUID(),
+          deviceId,
+          name: rawName || `Guest-${deviceId.slice(0, 5)}`,
+          country,
+          device,
+          version,
+          online: true,
+          isBlocked: false,
+          lastSeen: Date.now(),
+          isOwner: false,
+        };
+        db.users.unshift(user);
+        db.stats.total_users = db.users.length;
+      } else {
+        if (country !== 'UN') {
+          user.country = country;
+        }
+        if (device && device !== 'Desktop PC') {
+          user.device = device;
+        } else if (!user.device) {
+          user.device = device;
+        }
+        if (version && version !== 'Unknown OS') {
+          user.version = version;
+        }
+        user.online = true;
+        user.lastSeen = Date.now();
+      }
     }
+
+    db.users.sort((a, b) => {
+      const aIs = isOwnerDevice(a);
+      const bIs = isOwnerDevice(b);
+      if (aIs && !bIs) return -1;
+      if (!aIs && bIs) return 1;
+      return 0;
+    });
 
     saveDb();
     res.json({ ok: true, user });
@@ -1534,7 +2789,7 @@ async function startServer() {
       res.json({ ok: true });
       return;
     }
-    if (user.isBlocked) {
+    if (user.isBlocked && !isOwnerDevice(user)) {
       res.json({ ok: false, blocked: true });
       return;
     }
@@ -1555,12 +2810,24 @@ async function startServer() {
 
   app.get('/api/users', requireAdmin, (_req, res) => {
     const now = Date.now();
-    res.json(
-      db.users.map((u) => ({
+    const mapped = db.users.map((u) => {
+      const isOwner = isOwnerDevice(u);
+      return {
         ...u,
+        name: isOwner ? 'Owner' : u.name,
+        isOwner,
+        isBlocked: isOwner ? false : u.isBlocked,
         online: Boolean(u.online && !u.isBlocked && now - u.lastSeen < 120_000),
-      }))
-    );
+      };
+    });
+
+    mapped.sort((a, b) => {
+      if (a.isOwner && !b.isOwner) return -1;
+      if (!a.isOwner && b.isOwner) return 1;
+      return 0;
+    });
+
+    res.json(mapped);
   });
 
   app.post('/api/users/:id/block', requireOwner, (req, res) => {
@@ -1568,6 +2835,10 @@ async function startServer() {
     const user = db.users.find((u) => String(u.id) === id);
     if (!user) {
       res.status(404).json({ error: 'Device not found.' });
+      return;
+    }
+    if (isOwnerDevice(user)) {
+      res.status(400).json({ error: 'Cannot block the Owner device.' });
       return;
     }
     user.isBlocked = !user.isBlocked;
@@ -1578,6 +2849,11 @@ async function startServer() {
 
   app.delete('/api/users/:id', requireOwner, (req, res) => {
     const id = String(req.params.id);
+    const user = db.users.find((u) => String(u.id) === id);
+    if (user && isOwnerDevice(user)) {
+      res.status(400).json({ error: 'Cannot delete the Owner device.' });
+      return;
+    }
     const idx = db.users.findIndex((u) => String(u.id) === id);
     if (idx === -1) {
       res.status(404).json({ error: 'Device not found.' });
@@ -1614,6 +2890,10 @@ async function startServer() {
       onlineCount: onlineDevices.length,
       totalDevices: db.users.length,
       dbBackend,
+      mongoConfigured: Boolean(process.env.MONGODB_URI?.trim()),
+      persistentStorage: dbBackend === 'mongodb' || HAS_PERSISTENT_DISK,
+      lastMongoError,
+      lastMongoSyncAt,
       uptimeSec: Math.round(process.uptime()),
       visits: db.stats.visits,
       downloads: db.stats.global_downloads,
@@ -1821,17 +3101,101 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(ROOT_DIR, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(distDir, 'index.html'));
+    const indexHtmlPath = path.resolve(distDir, 'index.html');
+    const assetsDir = path.resolve(distDir, 'assets');
+
+    if (!fs.existsSync(indexHtmlPath)) {
+      console.error(`Missing production build at ${indexHtmlPath}. Run "npm run build" before starting.`);
+    }
+
+    // Serve hashed Vite assets with immutable caching and strict 404 on missing files
+    app.use(
+      '/assets',
+      express.static(assetsDir, {
+        maxAge: '1y',
+        immutable: true,
+        fallthrough: false,
+      })
+    );
+    app.use('/assets', (_err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+      res.status(404).type('text/plain').send('Asset not found');
+    });
+
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (base === 'index.html' || base === 'sw.js') {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+          }
+        },
+      })
+    );
+
+    app.get('*', (req, res) => {
+      // Never return index.html for missing static asset/file extensions
+      if (/\.(js|mjs|css|map|png|jpe?g|webp|gif|svg|ico|json|woff2?|ttf|txt|xml)$/i.test(req.path)) {
+        res.status(404).type('text/plain').send('Not found');
+        return;
+      }
+      if (!fs.existsSync(indexHtmlPath)) {
+        res.status(503).type('text/plain').send('Application build missing. Run npm run build.');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      res.sendFile(indexHtmlPath);
     });
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`LMOD-FREE server running at http://0.0.0.0:${PORT} [db=${dbBackend}]`);
+    console.log(
+      `LMOD-FREE server running at http://0.0.0.0:${PORT} [db=${dbBackend}, persistent=${dbBackend === 'mongodb' || HAS_PERSISTENT_DISK}, dataDir=${DATA_DIR}]`
+    );
+    void warmAllPackagesIntoRam();
   });
-  // Allow large 1 GB .zip uploads without premature HTTP socket timeout
+  // Allow large 1 GB .zip uploads without premature HTTP socket timeout and keep sockets warm for parallel Range streams
   server.requestTimeout = 0;
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+
+  let shuttingDown = false;
+  async function handleGracefulShutdown(signal: string) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}; flushing database and active GridFS uploads before exit...`);
+    if (mongoReconnectTimer) {
+      clearInterval(mongoReconnectTimer);
+      mongoReconnectTimer = null;
+    }
+    if (mongoRetryTimer) {
+      clearTimeout(mongoRetryTimer);
+      mongoRetryTimer = null;
+    }
+    writeLocalDbFiles(db, true);
+
+    await Promise.race([
+      Promise.allSettled([
+        dbBackend === 'mongodb' ? flushMongoWrites() : Promise.resolve(),
+        ...Array.from(pendingGridFsUploads.values()),
+      ]),
+      new Promise((resolve) => setTimeout(resolve, 8000)),
+    ]);
+
+    if (mongoClient) {
+      await mongoClient.close().catch(() => {});
+    }
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 1500).unref();
+  }
+
+  process.once('SIGTERM', () => void handleGracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => void handleGracefulShutdown('SIGINT'));
 }
 
 startServer();

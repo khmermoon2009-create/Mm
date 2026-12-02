@@ -21,3 +21,7 @@ services:
         sync: false
       - key: OWNER_PASSWORD
         sync: false
+      # Optional: Set DATA_DIR=/var/data when attaching a Render Persistent Disk
+      # - key: DATA_DIR
+      #   value: /var/data
+
