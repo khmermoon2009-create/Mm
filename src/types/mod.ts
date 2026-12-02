@@ -28,6 +28,7 @@ export interface ModItem {
   videoUrl?: string;
   downloadUrl: string;
   zipFile?: ZipPackageMeta | null;
+  extraZipFile?: ZipPackageMeta | null;
 }
 
 export interface CategoryItem {
