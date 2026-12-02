@@ -315,26 +315,25 @@ export async function saveSettingsApi(
 export async function updateModPackageApi(
   token: string,
   modId: number,
-  zipFile: ZipPackageMeta,
-  size?: string
+  zipFile: ZipPackageMeta | null,
+  size?: string,
+  slot: 'primary' | 'extra' = 'primary'
 ): Promise<{ ok: boolean; mod?: ModItem; error?: string }> {
-  if (isLocalOfflinePackage(zipFile.storedName)) {
+  if (zipFile && isLocalOfflinePackage(zipFile.storedName)) {
     try {
       const existingList = await getOfflineMods();
       const existing = existingList.find((m) => m.id === modId);
-      if (
-        existing?.zipFile?.storedName &&
-        existing.zipFile.storedName !== zipFile.storedName &&
-        isLocalOfflinePackage(existing.zipFile.storedName)
-      ) {
+      const prevStored =
+        slot === 'extra' ? existing?.extraZipFile?.storedName : existing?.zipFile?.storedName;
+      if (prevStored && prevStored !== zipFile.storedName && isLocalOfflinePackage(prevStored)) {
         const { deleteLocalPackageBlob } = await import('../utils/offlineStore');
-        await deleteLocalPackageBlob(existing.zipFile.storedName);
+        await deleteLocalPackageBlob(prevStored);
       }
       const mod = await saveOfflineMod({
         ...(existing || { id: modId }),
         id: modId,
-        zipFile,
-        size: size || zipFile.sizeFormatted,
+        ...(slot === 'extra' ? { extraZipFile: zipFile } : { zipFile }),
+        size: size || existing?.size || zipFile.sizeFormatted,
         downloadUrl: '',
       });
       return { ok: true, mod };
@@ -346,6 +345,23 @@ export async function updateModPackageApi(
     }
   }
 
+  if (slot === 'extra' && !zipFile && typeof navigator !== 'undefined' && navigator.onLine === false) {
+    try {
+      const existingList = await getOfflineMods();
+      const existing = existingList.find((m) => m.id === modId);
+      if (existing) {
+        if (existing.extraZipFile?.storedName && isLocalOfflinePackage(existing.extraZipFile.storedName)) {
+          const { deleteLocalPackageBlob } = await import('../utils/offlineStore');
+          await deleteLocalPackageBlob(existing.extraZipFile.storedName);
+        }
+        const mod = await saveOfflineMod({ ...existing, extraZipFile: null });
+        return { ok: true, mod };
+      }
+    } catch {
+      // fall through to network request
+    }
+  }
+
   try {
     const res = await fetch(`/api/mods/${modId}/package`, {
       method: 'PATCH',
@@ -354,8 +370,9 @@ export async function updateModPackageApi(
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({
+        slot,
         zipFile,
-        size: size || zipFile.sizeFormatted,
+        size: size || zipFile?.sizeFormatted,
       }),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -382,6 +399,7 @@ export async function saveModApi(
 ): Promise<{ ok: boolean; mod?: ModItem; error?: string }> {
   const isLocalMod =
     isLocalOfflinePackage(payload.zipFile?.storedName) ||
+    isLocalOfflinePackage(payload.extraZipFile?.storedName) ||
     (typeof navigator !== 'undefined' && navigator.onLine === false);
 
   if (isLocalMod) {
