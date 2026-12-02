@@ -312,6 +312,70 @@ export async function saveSettingsApi(
   return data;
 }
 
+export async function updateModPackageApi(
+  token: string,
+  modId: number,
+  zipFile: ZipPackageMeta,
+  size?: string
+): Promise<{ ok: boolean; mod?: ModItem; error?: string }> {
+  if (isLocalOfflinePackage(zipFile.storedName)) {
+    try {
+      const existingList = await getOfflineMods();
+      const existing = existingList.find((m) => m.id === modId);
+      if (
+        existing?.zipFile?.storedName &&
+        existing.zipFile.storedName !== zipFile.storedName &&
+        isLocalOfflinePackage(existing.zipFile.storedName)
+      ) {
+        const { deleteLocalPackageBlob } = await import('../utils/offlineStore');
+        await deleteLocalPackageBlob(existing.zipFile.storedName);
+      }
+      const mod = await saveOfflineMod({
+        ...(existing || { id: modId }),
+        id: modId,
+        zipFile,
+        size: size || zipFile.sizeFormatted,
+        downloadUrl: '',
+      });
+      return { ok: true, mod };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to update local package.',
+      };
+    }
+  }
+
+  try {
+    const res = await fetch(`/api/mods/${modId}/package`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        zipFile,
+        size: size || zipFile.sizeFormatted,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      mod?: ModItem;
+      error?: string;
+    };
+    if (!res.ok || !data.ok || !data.mod) {
+      return { ok: false, error: data.error || 'Failed to update mod package on server.' };
+    }
+    await deleteOfflineMod(modId);
+    return { ok: true, mod: data.mod };
+  } catch {
+    return {
+      ok: false,
+      error: 'Network error while updating package on server. Please try again.',
+    };
+  }
+}
+
 export async function saveModApi(
   token: string,
   payload: Partial<ModItem>
@@ -341,11 +405,21 @@ export async function saveModApi(
       },
       body: JSON.stringify(payload),
     });
-    const data = await res.json();
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      mod?: ModItem;
+      error?: string;
+    };
     if (!res.ok) return { ok: false, error: data.error || 'Failed to save mod' };
-    return data;
+    if (data.mod?.id) {
+      await deleteOfflineMod(data.mod.id);
+    }
+    return { ok: Boolean(data.ok), mod: data.mod, error: data.error };
   } catch {
-    // Offline/network error fallback: store mod locally so user doesn't lose work
+    // If editing an existing online mod, report the network failure so edits aren't shadowed by server mods
+    if (payload.id) {
+      return { ok: false, error: 'Network error while updating mod on server. Please retry.' };
+    }
     try {
       const mod = await saveOfflineMod(payload);
       return { ok: true, mod };
