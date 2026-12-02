@@ -2126,9 +2126,11 @@ async function startServer() {
       const applyDownloadHeaders = (totalLen: number, lastModifiedStr?: string) => {
         res.setHeader('Content-Type', mimeType);
         res.setHeader('Accept-Ranges', 'bytes');
-        res.setHeader('Cache-Control', 'private, max-age=0, must-revalidate');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
         res.setHeader('X-Accel-Buffering', 'no');
-        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
         res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
         res.setHeader(
           'Content-Disposition',
@@ -2404,15 +2406,91 @@ async function startServer() {
     }
 
     if (isSafeHttpUrl(mod.downloadUrl)) {
+      let targetUrl = mod.downloadUrl.trim();
+      const isHttpsReq = req.secure || req.headers['x-forwarded-proto'] === 'https';
+      if (isHttpsReq && targetUrl.toLowerCase().startsWith('http://')) {
+        try {
+          const parsed = new URL(targetUrl);
+          if (
+            parsed.hostname !== 'localhost' &&
+            parsed.hostname !== '127.0.0.1' &&
+            parsed.hostname !== '[::1]'
+          ) {
+            parsed.protocol = 'https:';
+            targetUrl = parsed.toString();
+          }
+        } catch {
+          // keep original URL
+        }
+      }
       if (req.method === 'HEAD') {
         res.status(200).setHeader('X-Download-Mode', 'external-url').end();
         return;
       }
-      res.redirect(mod.downloadUrl);
+      res.redirect(targetUrl);
       return;
     }
 
     res.status(404).json({ error: 'No valid download source attached to this mod.' });
+  });
+
+  app.patch('/api/mods/:id/package', requireAdmin, (req, res) => {
+    const modId = Number(req.params.id);
+    if (!Number.isFinite(modId) || modId <= 0) {
+      res.status(400).json({ error: 'Invalid mod ID.' });
+      return;
+    }
+
+    const idx = db.mods.findIndex((m) => m.id === modId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Mod not found.' });
+      return;
+    }
+
+    const body = req.body || {};
+    const zipFile: ZipPackageMeta | null =
+      body.zipFile && typeof body.zipFile.storedName === 'string' ? body.zipFile : null;
+
+    if (!zipFile) {
+      res.status(400).json({ error: 'Valid .zip, .apk, or .lua package metadata is required.' });
+      return;
+    }
+
+    if (zipFile.storedName.startsWith('local-idb:')) {
+      res.status(400).json({
+        error: 'Offline-only packages cannot be attached to an online store mod. Turn on Use Internet.',
+      });
+      return;
+    }
+
+    const candidatePath = path.resolve(UPLOADS_DIR, path.basename(zipFile.storedName));
+    const existsLocally =
+      candidatePath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(candidatePath);
+    if (!existsLocally && dbBackend !== 'mongodb') {
+      res.status(400).json({ error: 'Uploaded .zip/.apk/.lua package was not found on server.' });
+      return;
+    }
+
+    const previousZipName = db.mods[idx].zipFile?.storedName;
+    const nextSize =
+      typeof body.size === 'string' && body.size.trim()
+        ? body.size.trim()
+        : zipFile.sizeFormatted || db.mods[idx].size;
+
+    db.mods[idx] = {
+      ...db.mods[idx],
+      size: nextSize,
+      downloadUrl: `/api/mods/${modId}/download`,
+      zipFile,
+    };
+
+    if (previousZipName && previousZipName !== zipFile.storedName) {
+      cleanupUnreferencedZip(previousZipName);
+    }
+
+    pushLog('upload', `Updated "${db.mods[idx].title}" package -> ${zipFile.originalName} (${zipFile.sizeFormatted})`);
+    saveDb({ mods: true, state: true });
+    res.json({ ok: true, mod: db.mods[idx] });
   });
 
   app.post('/api/mods', requireAdmin, (req, res) => {
@@ -2451,11 +2529,14 @@ async function startServer() {
       return;
     }
 
+    const filteredImages: string[] = Array.isArray(body.images)
+      ? body.images.filter(
+          (i: unknown) => typeof i === 'string' && isSafeImageOrUrl(i.trim(), true)
+        )
+      : [];
     const images: string[] =
-      Array.isArray(body.images) && body.images.length > 0
-        ? body.images.filter(
-            (i: unknown) => typeof i === 'string' && isSafeImageOrUrl(i.trim(), true)
-          )
+      filteredImages.length > 0
+        ? filteredImages
         : [
             'https://images.unsplash.com/photo-1542751371-adc38448a05e?auto=format&fit=crop&w=900&q=80',
           ];
