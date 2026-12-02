@@ -41,6 +41,7 @@ import {
 import type { AuthRole } from './services/api';
 import {
   detectCountryFromTimezone,
+  ensureHttpsUrl,
   filterModsByCategory,
   getPackageExtension,
   isSafeHttpUrl,
@@ -510,6 +511,12 @@ export default function App() {
       if (modsRes.status === 'fulfilled') {
         const modList = modsRes.value;
         setMods(modList);
+        warmedModsRef.current.clear();
+
+        setSelectedMod((prev) => {
+          if (!prev) return null;
+          return modList.find((m) => m.id === prev.id) || null;
+        });
 
         const lovedMap: Record<number, boolean> = {};
         const ratedMap: Record<number, boolean> = {};
@@ -673,11 +680,31 @@ export default function App() {
     window.history.pushState(null, '', nextPath);
   }
 
-  function triggerBrowserFileSave(urlOrModId: string | number, filename: string) {
-    const directUrl = typeof urlOrModId === 'number' ? `/api/mods/${urlOrModId}/download?direct=1` : urlOrModId;
+  function triggerBrowserFileSave(
+    urlOrModId: string | number,
+    filename: string,
+    versionTag?: number | string
+  ) {
+    const versionSuffix =
+      typeof versionTag === 'number' || typeof versionTag === 'string'
+        ? `&v=${encodeURIComponent(String(versionTag))}`
+        : '';
+    const rawUrl =
+      typeof urlOrModId === 'number'
+        ? `/api/mods/${urlOrModId}/download?direct=1${versionSuffix}`
+        : ensureHttpsUrl(urlOrModId);
+    const directUrl =
+      rawUrl.startsWith('/') && typeof window !== 'undefined'
+        ? `${window.location.origin}${rawUrl}`
+        : rawUrl;
+    const isEmbeddedFrame =
+      typeof window !== 'undefined' && window.top !== window.self && !directUrl.startsWith('blob:');
     const a = document.createElement('a');
     a.href = directUrl;
     a.download = filename;
+    if (isEmbeddedFrame) {
+      a.target = '_blank';
+    }
     a.rel = 'noopener noreferrer';
     document.body.appendChild(a);
     a.click();
@@ -793,13 +820,13 @@ export default function App() {
         }
 
         // Direct native Google Chrome download for server packages
-        triggerBrowserFileSave(mod.id, targetFilename);
+        triggerBrowserFileSave(mod.id, targetFilename, mod.zipFile.uploadedAt);
         addToast('download', `Downloading ${targetFilename}...`);
         return;
       }
 
       const a = document.createElement('a');
-      a.href = mod.downloadUrl;
+      a.href = ensureHttpsUrl(mod.downloadUrl);
       a.target = '_blank';
       a.rel = 'noopener noreferrer';
       document.body.appendChild(a);
