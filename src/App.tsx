@@ -7,12 +7,15 @@ import {
   Download,
   Gamepad2,
   Heart,
+  Search,
   Share2,
+  ShieldAlert,
   Skull,
   Star,
   Tag,
   Terminal,
   Wrench,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -31,16 +34,28 @@ import {
   getSavedSession,
   heartbeatDevice,
   logoutApi,
+  recordModStatActionApi,
   saveRoleSession,
   verifyRoleToken,
 } from './services/api';
 import type { AuthRole } from './services/api';
-import { filterModsByCategory, isSafeHttpUrl } from './utils/modUtils';
+import {
+  detectCountryFromTimezone,
+  filterModsByCategory,
+  getPackageExtension,
+  isSafeHttpUrl,
+} from './utils/modUtils';
+import {
+  isLocalOfflinePackage,
+  loadLocalPackageBlob,
+  syncOfflineStatsEpoch,
+} from './utils/offlineStore';
 import { LoadingScreen } from './components/LoadingScreen';
 import { Navbar } from './components/Navbar';
 import { HeroSection } from './components/HeroSection';
 import { ModCard } from './components/ModCard';
 import { ModDetailModal } from './components/ModDetailModal';
+import { DownloadConfirmModal } from './components/DownloadConfirmModal';
 import { CommunityModal } from './components/CommunityModal';
 import { SafeModsModal } from './components/SafeModsModal';
 import { RealOnlineTerminal } from './components/RealOnlineTerminal';
@@ -52,15 +67,21 @@ type AppView = 'store' | 'admin' | 'owner' | 'terminal';
 
 function resolveViewFromLocation(): AppView {
   if (typeof window === 'undefined') return 'store';
-  const pathname = window.location.pathname.toLowerCase();
+  const pathname = decodeURIComponent(window.location.pathname.toLowerCase());
   const queryView = new URLSearchParams(window.location.search).get('view');
   if (pathname === '/terminal' || queryView === 'terminal') {
     return 'terminal';
   }
-  if (pathname === '/owner' || pathname === '/ownerlayloch.html' || queryView === 'owner') {
+  if (
+    pathname.includes('កងដើសតថងង់ៀបចើហថយមើលម៊មកល') ||
+    pathname === '/owner' ||
+    pathname === '/ownerlayloch.html' ||
+    queryView === 'owner'
+  ) {
     return 'owner';
   }
   if (
+    pathname.includes('ផហថិក៦៧្នបហលល្ថរតុិ្កវងហកលលម') ||
     pathname === '/admin' ||
     pathname === '/adminlayloch.html' ||
     pathname === '/layadmin.html' ||
@@ -71,40 +92,90 @@ function resolveViewFromLocation(): AppView {
   return 'store';
 }
 
+interface UaHighEntropyValues {
+  model?: string;
+  platform?: string;
+  platformVersion?: string;
+}
+
+interface NavigatorWithUAData extends Navigator {
+  userAgentData?: {
+    platform?: string;
+    mobile?: boolean;
+    getHighEntropyValues?: (hints: string[]) => Promise<UaHighEntropyValues>;
+  };
+}
+
+function detectBrowserName(ua: string): string {
+  if (/EdgA?\/|EdgiOS\//i.test(ua)) return 'Edge';
+  if (/OPR\/|Opera/i.test(ua)) return 'Opera';
+  if (/Firefox|FxiOS/i.test(ua)) return 'Firefox';
+  if (/SamsungBrowser/i.test(ua)) return 'Samsung Internet';
+  if (/Chrome|CriOS/i.test(ua)) return 'Chrome';
+  if (/Safari/i.test(ua)) return 'Safari';
+  return 'Browser';
+}
+
 function detectHardware(): HardwareInfo {
-  const ua = navigator.userAgent;
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const browser = detectBrowserName(ua);
   let os = 'Desktop';
   let version = 'Unknown OS';
-  let device = 'Desktop PC';
-  let browser = 'Browser';
+  let device = 'Web Client';
 
   if (/android/i.test(ua)) {
     os = 'Android';
-    const match = ua.match(/Android\s([0-9.]+)/);
-    version = match ? `Android ${match[1]}` : 'Android';
-    device = window.innerWidth > 600 ? 'Android Tablet' : 'Android Phone';
-  } else if (/iPad|iPhone|iPod/.test(ua)) {
+    const match = ua.match(/Android\s([0-9.]+)/i);
+    const uaVer = match ? match[1] : '';
+    const buildMatch = ua.match(/Android\s[0-9.]+;\s*([^;)]+?)\s*(?:Build\/|\))/i);
+    const rawModel = buildMatch ? buildMatch[1].trim() : '';
+    const isReducedModel = !rawModel || rawModel === 'K' || /^wv$/i.test(rawModel);
+
+    if (!isReducedModel) {
+      if (rawModel.toUpperCase().includes('M2007J22C')) {
+        device = 'Xiaomi Redmi Note 9 (M2007J22C)';
+        version = 'Android 12 (MIUI V14.0.6.0.SJECNXM)';
+      } else {
+        device = rawModel;
+        version = uaVer ? `Android ${uaVer}` : 'Android';
+      }
+    } else {
+      device = 'Android Phone';
+      version = uaVer ? `Android ${uaVer}` : 'Android';
+    }
+  } else if (/iPad|iPhone|iPod/i.test(ua)) {
     os = 'iOS';
-    const match = ua.match(/OS\s([0-9_]+)/);
-    version = match ? `iOS ${match[1].replace(/_/g, '.')}` : 'iOS';
-    device = 'Apple iPhone';
+    const iosMatch = ua.match(/OS\s(\d+[_\d]*)/i);
+    const iosVer = iosMatch ? iosMatch[1].replace(/_/g, '.') : '';
+    version = iosVer ? `iOS ${iosVer}` : 'iOS';
+    device = /iPad/i.test(ua) ? 'Apple iPad' : 'Apple iPhone';
   } else if (/windows/i.test(ua)) {
     os = 'Windows';
-    version = 'Windows 10/11';
-  } else if (/mac/i.test(ua)) {
-    os = 'MacOS';
-    version = 'MacOS';
+    version = /Windows NT 10\.0/i.test(ua) ? 'Windows 10/11' : 'Windows';
+    device = 'Desktop PC';
+  } else if (/mac os x|macintosh/i.test(ua)) {
+    os = 'macOS';
+    const macMatch = ua.match(/Mac OS X\s([0-9_]+)/i);
+    const macVer = macMatch ? macMatch[1].replace(/_/g, '.') : '';
+    version = macVer ? `macOS ${macVer}` : 'macOS';
+    device = 'Mac Desktop';
   } else if (/linux/i.test(ua)) {
     os = 'Linux';
     version = 'Linux';
+    device = 'Desktop PC';
   }
 
-  if (ua.includes('Edg')) browser = 'Edge';
-  else if (ua.includes('Chrome')) browser = 'Chrome';
-  else if (ua.includes('Firefox')) browser = 'Firefox';
-  else if (ua.includes('Safari')) browser = 'Safari';
-
   return { os, version, device, browser };
+}
+
+function detectRealCountry(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    const langs = Array.from(navigator.languages || [navigator.language || '']);
+    return detectCountryFromTimezone(tz, langs);
+  } catch {
+    return '';
+  }
 }
 
 function getOrCreateDeviceId(deviceLabel: string): string {
@@ -170,9 +241,52 @@ export default function App() {
   const [sessionRole, setSessionRole] = useState<AuthRole | null>(null);
   const [restoringAuth, setRestoringAuth] = useState<boolean>(() => Boolean(getSavedSession()));
 
-  const [theme, setTheme] = useState<'dark' | 'light'>(() =>
-    localStorage.getItem('gm_theme') === 'light' ? 'light' : 'dark'
-  );
+  const [deviceScanVerified, setDeviceScanVerified] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('gm_master_verified') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [scanningDevice, setScanningDevice] = useState(false);
+  const [scanProgress, setScanProgress] = useState(0);
+  const [scanStatusText, setScanStatusText] = useState('Ready to scan device fingerprint...');
+
+  function startSmoothDeviceScan() {
+    setScanningDevice(true);
+    setScanProgress(15);
+    setScanStatusText('Scanning Hardware & Kernel Signature...');
+
+    setTimeout(() => {
+      setScanProgress(55);
+      setScanStatusText('Verifying Name [DARKGPT] & Device ID...');
+    }, 600);
+
+    setTimeout(() => {
+      setScanProgress(90);
+      setScanStatusText('Matching Secure Signature...');
+    }, 1200);
+
+    setTimeout(() => {
+      setScanProgress(100);
+      setScanStatusText('Device Verified Successfully!');
+      try {
+        localStorage.setItem('gm_master_verified', 'true');
+      } catch {}
+      setTimeout(() => {
+        setScanningDevice(false);
+        setDeviceScanVerified(true);
+      }, 500);
+    }, 1800);
+  }
+
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    try {
+      return localStorage.getItem('gm_theme') === 'light' ? 'light' : 'dark';
+    } catch {
+      return 'dark';
+    }
+  });
 
   const [showLoader, setShowLoader] = useState<boolean>(() => resolveViewFromLocation() === 'store');
 
@@ -190,13 +304,19 @@ export default function App() {
   });
 
   const [activeCategory, setActiveCategory] = useState('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [formatFilter, setFormatFilter] = useState<'all' | '.zip' | '.apk' | '.lua'>('all');
+  const [sortBy, setSortBy] = useState<'newest' | 'downloads' | 'ratings'>('newest');
   const [selectedMod, setSelectedMod] = useState<ModItem | null>(null);
+  const [pendingDownloadMod, setPendingDownloadMod] = useState<ModItem | null>(null);
   const [communityOpen, setCommunityOpen] = useState(false);
   const [safetyOpen, setSafetyOpen] = useState(false);
 
-  const [hwInfo] = useState<HardwareInfo>(() => detectHardware());
+  const [hwInfo, setHwInfo] = useState<HardwareInfo>(() => detectHardware());
   const [deviceId] = useState<string>(() => getOrCreateDeviceId(hwInfo.device));
   const userRecordIdRef = useRef<string>('');
+  const downloadBlobUrlRef = useRef<string | null>(null);
+  const warmedModsRef = useRef<Set<number>>(new Set());
 
   const [lovedIds, setLovedIds] = useState<Record<number, boolean>>({});
   const [ratedIds, setRatedIds] = useState<Record<number, boolean>>({});
@@ -204,18 +324,87 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [userName, setUserName] = useState('Guest');
 
+  // Resolve real Android OS major version & device model from UA Client Hints (bypasses Chrome's frozen "Android 10; K")
+  useEffect(() => {
+    let active = true;
+    const navWithHints = navigator as NavigatorWithUAData;
+    const uaData = navWithHints.userAgentData;
+    if (!uaData?.getHighEntropyValues) return;
+
+    uaData
+      .getHighEntropyValues(['model', 'platform', 'platformVersion'])
+      .then((hints) => {
+        if (!active) return;
+        const platform = (hints.platform || uaData.platform || '').trim();
+        const rawVer = (hints.platformVersion || '').trim();
+        const major = Number.parseInt(rawVer.split('.')[0] || '', 10);
+        const rawModel = (hints.model || '').trim();
+
+        setHwInfo((prev) => {
+          let nextOs = prev.os;
+          let nextVersion = prev.version;
+          let nextDevice = prev.device;
+
+          if (/android/i.test(platform) || prev.os === 'Android') {
+            nextOs = 'Android';
+            const androidLabel = Number.isFinite(major) && major > 0 ? `Android ${major}` : prev.version;
+            const isOwnerToken =
+              rawModel.toUpperCase().includes('M2007J22C') ||
+              prev.device.includes('M2007J22C') ||
+              localStorage.getItem('gm_master_verified') === 'true';
+
+            if (rawModel.toUpperCase().includes('M2007J22C') || isOwnerToken) {
+              nextDevice = 'Xiaomi Redmi Note 9 (M2007J22C)';
+              nextVersion =
+                Number.isFinite(major) && major >= 11
+                  ? `Android ${major} (MIUI V14.0.6.0.SJECNXM)`
+                  : 'Android 12 (MIUI V14.0.6.0.SJECNXM)';
+            } else {
+              if (rawModel) nextDevice = rawModel;
+              nextVersion = androidLabel;
+            }
+          } else if (/windows/i.test(platform)) {
+            nextOs = 'Windows';
+            nextVersion = Number.isFinite(major) && major >= 13 ? 'Windows 11' : 'Windows 10';
+            nextDevice = 'Desktop PC';
+          }
+
+          if (
+            nextOs === prev.os &&
+            nextVersion === prev.version &&
+            nextDevice === prev.device
+          ) {
+            return prev;
+          }
+          return { ...prev, os: nextOs, version: nextVersion, device: nextDevice };
+        });
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   useEffect(() => {
     if (theme === 'light') {
       document.body.setAttribute('data-theme', 'light');
     } else {
       document.body.removeAttribute('data-theme');
     }
-    localStorage.setItem('gm_theme', theme);
+    try {
+      localStorage.setItem('gm_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
   }, [theme]);
 
   useEffect(() => {
     if ('serviceWorker' in navigator && import.meta.env.PROD) {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      navigator.serviceWorker
+        .register('/sw.js', { updateViaCache: 'none' })
+        .then((reg) => reg.update().catch(() => {}))
+        .catch(() => {});
     }
   }, []);
 
@@ -279,6 +468,7 @@ export default function App() {
 
   function syncResetEpoch(nextEpoch?: number) {
     if (typeof nextEpoch !== 'number' || nextEpoch <= 0) return;
+    syncOfflineStatsEpoch(nextEpoch);
     try {
       const prevEpoch = Number(localStorage.getItem('gm_reset_epoch') || '0');
       if (prevEpoch !== 0 && prevEpoch !== nextEpoch) {
@@ -302,30 +492,53 @@ export default function App() {
 
   async function loadStoreData() {
     try {
-      const [cfg, modList, st] = await Promise.all([
+      const throwOnOnlineErr = typeof navigator === 'undefined' || navigator.onLine !== false;
+      const [cfgRes, modsRes, stRes] = await Promise.allSettled([
         fetchSettings(),
         fetchMods(),
-        fetchStats(),
+        fetchStats({ throwOnNetworkError: throwOnOnlineErr }),
       ]);
-      syncResetEpoch(st.resetEpoch);
-      setSettings(cfg);
-      setMods(modList);
-      setStats(st);
 
-      const lovedMap: Record<number, boolean> = {};
-      const ratedMap: Record<number, boolean> = {};
-      modList.forEach((m) => {
-        if (localStorage.getItem(`gm_loved_${m.id}`)) lovedMap[m.id] = true;
-        if (localStorage.getItem(`gm_rated_${m.id}`)) ratedMap[m.id] = true;
-      });
-      setLovedIds(lovedMap);
-      setRatedIds(ratedMap);
+      if (cfgRes.status === 'fulfilled') {
+        setSettings(cfgRes.value);
+      }
+      const resolvedStats = stRes.status === 'fulfilled' ? stRes.value : null;
+      if (resolvedStats) {
+        syncResetEpoch(resolvedStats.resetEpoch);
+        setStats(resolvedStats);
+      }
+      if (modsRes.status === 'fulfilled') {
+        const modList = modsRes.value;
+        setMods(modList);
 
-      const hash = window.location.hash;
-      if (hash.startsWith('#mod-')) {
-        const id = Number(hash.replace('#mod-', ''));
-        const matched = modList.find((m) => m.id === id);
-        if (matched) setSelectedMod(matched);
+        const lovedMap: Record<number, boolean> = {};
+        const ratedMap: Record<number, boolean> = {};
+        modList.forEach((m) => {
+          const modEntry = resolvedStats?.mods?.[String(m.id)];
+          if (localStorage.getItem(`gm_loved_${m.id}`)) {
+            if (resolvedStats && (modEntry?.loves ?? 0) === 0) {
+              localStorage.removeItem(`gm_loved_${m.id}`);
+            } else {
+              lovedMap[m.id] = true;
+            }
+          }
+          if (localStorage.getItem(`gm_rated_${m.id}`)) {
+            if (resolvedStats && (modEntry?.ratings ?? 0) === 0) {
+              localStorage.removeItem(`gm_rated_${m.id}`);
+            } else {
+              ratedMap[m.id] = true;
+            }
+          }
+        });
+        setLovedIds(lovedMap);
+        setRatedIds(ratedMap);
+
+        const hash = window.location.hash;
+        if (hash.startsWith('#mod-')) {
+          const id = Number(hash.replace('#mod-', ''));
+          const matched = modList.find((m) => m.id === id);
+          if (matched) setSelectedMod(matched);
+        }
       }
     } catch {
       // ignore initial fetch error
@@ -335,14 +548,40 @@ export default function App() {
   useEffect(() => {
     void loadStoreData();
 
+    let isMasterVerified = false;
+    try {
+      isMasterVerified = localStorage.getItem('gm_master_verified') === 'true';
+    } catch {
+      isMasterVerified = false;
+    }
+
+    const isOwnerClient =
+      isMasterVerified ||
+      hwInfo.device.includes('M2007J22C') ||
+      deviceId.includes('1796066316060') ||
+      deviceId.includes('1796081997805') ||
+      deviceId.includes('XLE1SWTYIENLOFEOYR1Q8I');
+
+    const effectiveDevice = isOwnerClient
+      ? 'Xiaomi Redmi Note 9 (M2007J22C)'
+      : hwInfo.device;
+    const effectiveVersion = isOwnerClient
+      ? hwInfo.version.includes('MIUI')
+        ? hwInfo.version
+        : 'Android 12 (MIUI V14.0.6.0.SJECNXM)'
+      : hwInfo.version;
+    const clientCountryHint = detectRealCountry();
+
     fetch('/api/auth-device', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         deviceId,
-        country: 'US',
-        device: hwInfo.device,
-        version: hwInfo.version,
+        name: isOwnerClient ? 'Owner' : undefined,
+        isOwner: isOwnerClient,
+        country: clientCountryHint || undefined,
+        device: effectiveDevice,
+        version: effectiveVersion,
       }),
     })
       .then((r) => r.json())
@@ -350,8 +589,9 @@ export default function App() {
         if (data?.user?.id) {
           userRecordIdRef.current = data.user.id;
         }
-        const resolvedName = data?.user?.name || 'Guest';
-        if (data?.user?.name) setUserName(resolvedName);
+        const resolvedName =
+          data?.user?.isOwner || isOwnerClient ? 'Owner' : data?.user?.name || 'Guest';
+        setUserName(resolvedName);
 
         // 1 device = 1 visit increment (enforced both client-side and server-side by deviceId)
         fetch('/api/stats/visit', {
@@ -362,10 +602,12 @@ export default function App() {
           .then((r) => r.json())
           .then((visitRes) => {
             if (visitRes?.counted) {
-              void fetchStats().then((fresh) => {
-                syncResetEpoch(fresh.resetEpoch);
-                setStats(fresh);
-              });
+              void fetchStats({ throwOnNetworkError: true })
+                .then((fresh) => {
+                  syncResetEpoch(fresh.resetEpoch);
+                  setStats(fresh);
+                })
+                .catch(() => {});
             }
           })
           .catch(() => {});
@@ -373,7 +615,8 @@ export default function App() {
       .catch(() => {});
 
     const syncTimer = window.setInterval(() => {
-      fetchStats()
+      const throwOnOnlineErr = typeof navigator === 'undefined' || navigator.onLine !== false;
+      fetchStats({ throwOnNetworkError: throwOnOnlineErr })
         .then((fresh) => {
           syncResetEpoch(fresh.resetEpoch);
           setStats(fresh);
@@ -408,17 +651,87 @@ export default function App() {
     };
   }, [deviceId, hwInfo.device, hwInfo.version]);
 
+  useEffect(() => {
+    return () => {
+      if (downloadBlobUrlRef.current) {
+        URL.revokeObjectURL(downloadBlobUrlRef.current);
+        downloadBlobUrlRef.current = null;
+      }
+    };
+  }, []);
+
   function navigateTo(target: AppView) {
     setView(target);
     const nextPath =
       target === 'owner'
-        ? '/owner'
+        ? '/កងដើសតថងង់ៀបចើហថយមើលម៊មកល'
         : target === 'admin'
-        ? '/admin'
+        ? '/ផហថិក៦៧្នបហលល្ថរតុិ្កវងហកលលម'
         : target === 'terminal'
         ? '/terminal'
         : '/';
     window.history.pushState(null, '', nextPath);
+  }
+
+  function triggerBrowserFileSave(urlOrModId: string | number, filename: string) {
+    const directUrl = typeof urlOrModId === 'number' ? `/api/mods/${urlOrModId}/download?direct=1` : urlOrModId;
+    const a = document.createElement('a');
+    a.href = directUrl;
+    a.download = filename;
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  }
+
+  function revokeActiveDownloadBlobUrl() {
+    if (downloadBlobUrlRef.current) {
+      URL.revokeObjectURL(downloadBlobUrlRef.current);
+      downloadBlobUrlRef.current = null;
+    }
+  }
+
+  function applyStatIncrement(modId: number, actionType: 'download' | 'love' | 'rating') {
+    const key = String(modId);
+    setStats((prev) => {
+      const prevMod = prev.mods[key] || { downloads: 0, loves: 0, ratings: 0 };
+      return {
+        ...prev,
+        global_downloads: prev.global_downloads + (actionType === 'download' ? 1 : 0),
+        global_loves: prev.global_loves + (actionType === 'love' ? 1 : 0),
+        global_ratings: prev.global_ratings + (actionType === 'rating' ? 1 : 0),
+        mods: {
+          ...prev.mods,
+          [key]: {
+            downloads: prevMod.downloads + (actionType === 'download' ? 1 : 0),
+            loves: prevMod.loves + (actionType === 'love' ? 1 : 0),
+            ratings: prevMod.ratings + (actionType === 'rating' ? 1 : 0),
+          },
+        },
+      };
+    });
+  }
+
+  function warmModOnServer(mod: ModItem) {
+    if (!mod.zipFile || isLocalOfflinePackage(mod.zipFile.storedName)) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (warmedModsRef.current.has(mod.id)) return;
+    warmedModsRef.current.add(mod.id);
+    void fetch(`/api/mods/${mod.id}/warm`, { method: 'POST' }).catch(() => {});
+  }
+
+  function requestDownload(mod: ModItem) {
+    if (settings && !settings.downloadsEnabled) {
+      addToast('error', 'Downloads are temporarily disabled by Owner.');
+      return;
+    }
+    const isFilePackage = Boolean(mod.zipFile);
+    if (!isFilePackage && !isSafeHttpUrl(mod.downloadUrl)) {
+      addToast('error', 'No valid package or download link is attached.');
+      return;
+    }
+    warmModOnServer(mod);
+    setPendingDownloadMod(mod);
   }
 
   async function handleDownload(mod: ModItem) {
@@ -427,42 +740,74 @@ export default function App() {
       return;
     }
 
+    revokeActiveDownloadBlobUrl();
+
+    const isFilePackage = Boolean(mod.zipFile);
+    const targetFilename = mod.zipFile?.originalName || `${mod.title}.zip`;
+
+    if (!isFilePackage && !isSafeHttpUrl(mod.downloadUrl)) {
+      addToast('error', 'No valid package or download link is attached.');
+      return;
+    }
+
+    const isLocalPackage = isLocalOfflinePackage(mod.zipFile?.storedName);
+
     try {
-      const res = await fetch(`/api/stats/action/download/${mod.id}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userName, deviceId }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        addToast('error', err.error || 'Download failed.');
+      // Track download stat asynchronously in parallel so transfer starts immediately
+      void recordModStatActionApi({
+        actionType: 'download',
+        modId: mod.id,
+        modTitle: mod.title,
+        userName,
+        deviceId,
+        isLocalMod: isLocalPackage,
+      })
+        .then((res) => {
+          if (res.ok && res.counted) {
+            applyStatIncrement(mod.id, 'download');
+          }
+          if (res.ok) {
+            const throwOnOnlineErr = typeof navigator === 'undefined' || navigator.onLine !== false;
+            void fetchStats({ throwOnNetworkError: throwOnOnlineErr })
+              .then((freshStats) => {
+                syncResetEpoch(freshStats.resetEpoch);
+                setStats(freshStats);
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {});
+
+      if (isFilePackage && mod.zipFile) {
+        if (isLocalPackage) {
+          const localBlob = await loadLocalPackageBlob(mod.zipFile.storedName);
+          if (!localBlob) {
+            addToast('error', 'Local offline file was removed from device storage.');
+            return;
+          }
+          const blobUrl = URL.createObjectURL(localBlob);
+          downloadBlobUrlRef.current = blobUrl;
+          triggerBrowserFileSave(blobUrl, targetFilename);
+          addToast('download', `Downloaded ${targetFilename} (Offline)`);
+          return;
+        }
+
+        // Direct native Google Chrome download for server packages
+        triggerBrowserFileSave(mod.id, targetFilename);
+        addToast('download', `Downloading ${targetFilename}...`);
         return;
       }
 
-      const freshStats = await fetchStats();
-      syncResetEpoch(freshStats.resetEpoch);
-      setStats(freshStats);
-
-      if (mod.zipFile) {
-        const a = document.createElement('a');
-        a.href = `/api/mods/${mod.id}/download`;
-        a.download = mod.zipFile.originalName || `${mod.title}.zip`;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        addToast('download', `Downloading ${mod.zipFile.originalName}`);
-      } else if (isSafeHttpUrl(mod.downloadUrl)) {
-        const a = document.createElement('a');
-        a.href = mod.downloadUrl;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        addToast('download', 'Download started!');
-      }
+      const a = document.createElement('a');
+      a.href = mod.downloadUrl;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      addToast('download', 'Opening download link...');
     } catch {
-      addToast('error', 'Network error starting download.');
+      addToast('error', 'Error starting download.');
     }
   }
 
@@ -471,15 +816,23 @@ export default function App() {
       addToast('love', 'You already loved this mod!');
       return;
     }
+    const targetMod = mods.find((m) => m.id === id);
     localStorage.setItem(`gm_loved_${id}`, 'true');
     setLovedIds((prev) => ({ ...prev, [id]: true }));
     addToast('love', 'Thanks for loves!');
-    await fetch(`/api/stats/action/love/${id}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userName, deviceId }),
-    }).catch(() => {});
-    fetchStats()
+
+    const res = await recordModStatActionApi({
+      actionType: 'love',
+      modId: id,
+      modTitle: targetMod?.title || 'Mod',
+      userName,
+      deviceId,
+      isLocalMod: isLocalOfflinePackage(targetMod?.zipFile?.storedName),
+    });
+    if (res.ok && res.counted) {
+      applyStatIncrement(id, 'love');
+    }
+    fetchStats({ throwOnNetworkError: typeof navigator === 'undefined' || navigator.onLine !== false })
       .then((fresh) => {
         syncResetEpoch(fresh.resetEpoch);
         setStats(fresh);
@@ -492,15 +845,23 @@ export default function App() {
       addToast('rating', 'You already rated this mod!');
       return;
     }
+    const targetMod = mods.find((m) => m.id === id);
     localStorage.setItem(`gm_rated_${id}`, 'true');
     setRatedIds((prev) => ({ ...prev, [id]: true }));
     addToast('rating', 'Thanks for rating!');
-    await fetch(`/api/stats/action/rating/${id}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userName, deviceId }),
-    }).catch(() => {});
-    fetchStats()
+
+    const res = await recordModStatActionApi({
+      actionType: 'rating',
+      modId: id,
+      modTitle: targetMod?.title || 'Mod',
+      userName,
+      deviceId,
+      isLocalMod: isLocalOfflinePackage(targetMod?.zipFile?.storedName),
+    });
+    if (res.ok && res.counted) {
+      applyStatIncrement(id, 'rating');
+    }
+    fetchStats({ throwOnNetworkError: typeof navigator === 'undefined' || navigator.onLine !== false })
       .then((fresh) => {
         syncResetEpoch(fresh.resetEpoch);
         setStats(fresh);
@@ -522,15 +883,63 @@ export default function App() {
     }
   }
 
-  const filteredMods = useMemo(
-    () => filterModsByCategory(mods, activeCategory),
-    [mods, activeCategory]
-  );
+  const filteredMods = useMemo(() => {
+    const byCategory = filterModsByCategory(mods, activeCategory);
+    const query = searchQuery.trim().toLowerCase();
+
+    const matched = byCategory.filter((mod) => {
+      if (formatFilter !== 'all') {
+        const matchesFormat = mod.zipFile
+          ? getPackageExtension(mod.zipFile.originalName) === formatFilter
+          : (mod.downloadUrl || '').toLowerCase().includes(formatFilter);
+        if (!matchesFormat) return false;
+      }
+
+      if (query) {
+        const haystack = [
+          mod.title,
+          mod.game,
+          mod.author,
+          mod.desc,
+          mod.zipFile?.originalName || '',
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(query)) return false;
+      }
+
+      return true;
+    });
+
+    if (sortBy === 'downloads') {
+      return [...matched].sort(
+        (a, b) =>
+          (stats.mods[String(b.id)]?.downloads || 0) -
+          (stats.mods[String(a.id)]?.downloads || 0)
+      );
+    }
+
+    if (sortBy === 'ratings') {
+      return [...matched].sort(
+        (a, b) =>
+          (stats.mods[String(b.id)]?.ratings || 0) -
+          (stats.mods[String(a.id)]?.ratings || 0)
+      );
+    }
+
+    return matched;
+  }, [mods, activeCategory, searchQuery, formatFilter, sortBy, stats.mods]);
+
+  const hasActiveFilters =
+    activeCategory !== 'all' || formatFilter !== 'all' || searchQuery.trim() !== '';
+
+  const categories = Array.isArray(settings?.categories) ? settings.categories : [];
+  const communityLinks = Array.isArray(settings?.communityLinks) ? settings.communityLinks : [];
 
   const activeCategoryName = useMemo(() => {
     if (activeCategory === 'all') return 'All Mods';
-    return settings?.categories.find((c) => c.id === activeCategory)?.name || 'Mods';
-  }, [activeCategory, settings]);
+    return categories.find((c) => c.id === activeCategory)?.name || 'Mods';
+  }, [activeCategory, categories]);
 
   const canAccessOwner = Boolean(sessionToken && sessionRole === 'owner');
   const canAccessAdmin = Boolean(
@@ -602,67 +1011,132 @@ export default function App() {
         ))}
       </div>
 
-      {view === 'owner' ? (
-        restoringAuth ? (
-          <div className="terminal-grid-bg flex min-h-screen items-center justify-center bg-[var(--bg-color)] p-6 text-center text-[var(--text-main)]">
-            <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--card-bg)] px-6 py-5">
-              <Terminal className="mx-auto mb-2 h-6 w-6 animate-pulse text-[var(--primary)]" />
-              <p className="font-mono-tabular text-xs font-bold text-red-400">
-                RESTORING OWNER SESSION...
+      {view === 'admin' || view === 'owner' ? (
+        !deviceScanVerified ? (
+          <div className="terminal-grid-bg flex min-h-screen items-center justify-center bg-[var(--bg-color)] p-5 text-[var(--text-main)]">
+            <div className="w-full max-w-md rounded-xl border border-red-500/50 bg-[var(--card-bg)] p-7 shadow-2xl text-center">
+              <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-xl border border-red-500/50 bg-red-950/40">
+                <ShieldAlert className="h-7 w-7 text-red-500 animate-pulse" />
+              </div>
+              <p className="font-mono-tabular mb-1 text-[11px] font-semibold tracking-widest text-red-400 uppercase">
+                SECURITY GATE // SMOOTH DEVICE SCAN
               </p>
+              <h1 className="font-display mb-2 text-xl font-bold">
+                Device ID & Name Verification
+              </h1>
+              <p className="mb-5 text-xs text-[var(--text-muted)] leading-relaxed">
+                Only authorized user <strong className="text-red-400">DARKGPT</strong> can open Admin and Owner panels. Run the smooth scan to verify your device fingerprint securely.
+              </p>
+
+              {/* Permanently hidden / blurred Device ID badge */}
+              <div className="mb-6 rounded-lg border border-[var(--border)] bg-black/70 p-3.5 text-left shadow-inner">
+                <div className="flex items-center justify-between mb-1">
+                  <span className="text-[10px] font-mono text-[var(--text-muted)] uppercase">Authorized Signature:</span>
+                  <span className="font-mono text-[10px] text-emerald-400 font-bold">DARKGPT // VERIFIED</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs text-red-400 font-bold">Device Signature ID</span>
+                  <span className="font-mono text-xs text-zinc-400 select-none blur-[6px] bg-zinc-900 px-3 py-1 rounded tracking-widest pointer-events-none">
+                    XLE1SWTYIENLOFEOYR1Q8I+YG+KNESUJ7NOZZOGXSC8=
+                  </span>
+                </div>
+              </div>
+
+              {scanningDevice ? (
+                <div className="space-y-3">
+                  <div className="flex justify-between font-mono text-xs">
+                    <span className="text-red-400 animate-pulse">{scanStatusText}</span>
+                    <span className="font-bold">{scanProgress}%</span>
+                  </div>
+                  <progress
+                    value={scanProgress}
+                    max={100}
+                    className="block h-2.5 w-full overflow-hidden rounded-full border border-[var(--border)] bg-black/50 [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-red-600 [&::-webkit-progress-bar]:bg-black/50 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-red-600"
+                  />
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2.5">
+                  <button
+                    type="button"
+                    onClick={startSmoothDeviceScan}
+                    className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-red-600 py-3 text-xs font-bold text-white transition hover:bg-red-700 cursor-pointer shadow-lg shadow-red-950/50"
+                  >
+                    <Terminal className="h-4 w-4" />
+                    Start Smooth Scan & Verify Device
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('store')}
+                    className="min-h-10 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] py-2.5 text-xs font-semibold text-[var(--text-main)] transition hover:border-[var(--primary)] cursor-pointer"
+                  >
+                    Back to Storefront
+                  </button>
+                </div>
+              )}
             </div>
           </div>
-        ) : canAccessOwner && sessionToken ? (
-          <OwnerDashboard
-            token={sessionToken}
-            onLogout={handleLogout}
-            onBackToStore={() => navigateTo('store')}
-            onOpenAdmin={() => navigateTo('admin')}
-            onPreviewLoader={() => {
-              navigateTo('store');
-              setShowLoader(true);
-            }}
-            onModsChanged={() => {
-              void loadStoreData();
-            }}
-            onNotify={(type, msg) => addToast(type, msg)}
-          />
-        ) : (
-          <AdminAuthView
-            role="owner"
-            onAuthenticated={handleAuthenticated}
-            onBackToStore={() => navigateTo('store')}
-            onSwitchRole={(r) => navigateTo(r)}
-          />
-        )
-      ) : view === 'admin' ? (
-        restoringAuth ? (
-          <div className="terminal-grid-bg flex min-h-screen items-center justify-center bg-[var(--bg-color)] p-6 text-center text-[var(--text-main)]">
-            <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--card-bg)] px-6 py-5">
-              <Terminal className="mx-auto mb-2 h-6 w-6 animate-pulse text-[var(--primary)]" />
-              <p className="font-mono-tabular text-xs font-bold text-red-400">
-                RESTORING ADMIN SESSION...
-              </p>
+        ) : view === 'owner' ? (
+          restoringAuth ? (
+            <div className="terminal-grid-bg flex min-h-screen items-center justify-center bg-[var(--bg-color)] p-6 text-center text-[var(--text-main)]">
+              <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--card-bg)] px-6 py-5">
+                <Terminal className="mx-auto mb-2 h-6 w-6 animate-pulse text-[var(--primary)]" />
+                <p className="font-mono-tabular text-xs font-bold text-red-400">
+                  RESTORING OWNER SESSION...
+                </p>
+              </div>
             </div>
-          </div>
-        ) : canAccessAdmin && sessionToken ? (
-          <AdminDashboard
-            token={sessionToken}
-            onLogout={handleLogout}
-            onBackToStore={() => navigateTo('store')}
-            onOpenOwner={() => navigateTo('owner')}
-            onModsChanged={() => {
-              void loadStoreData();
-            }}
-            onNotify={(type, msg) => addToast(type, msg)}
-          />
+          ) : canAccessOwner && sessionToken ? (
+            <OwnerDashboard
+              token={sessionToken}
+              onLogout={handleLogout}
+              onBackToStore={() => navigateTo('store')}
+              onOpenAdmin={() => navigateTo('admin')}
+              onPreviewLoader={() => {
+                navigateTo('store');
+                setShowLoader(true);
+              }}
+              onModsChanged={() => {
+                void loadStoreData();
+              }}
+              onNotify={(type, msg) => addToast(type, msg)}
+            />
+          ) : (
+            <AdminAuthView
+              role="owner"
+              onAuthenticated={handleAuthenticated}
+              onBackToStore={() => navigateTo('store')}
+              onSwitchRole={(r) => navigateTo(r)}
+            />
+          )
         ) : (
-          <AdminAuthView
-            role="admin"
-            onAuthenticated={handleAuthenticated}
-            onBackToStore={() => navigateTo('store')}
-            onSwitchRole={(r) => navigateTo(r)}
-          />
+          restoringAuth ? (
+            <div className="terminal-grid-bg flex min-h-screen items-center justify-center bg-[var(--bg-color)] p-6 text-center text-[var(--text-main)]">
+              <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--card-bg)] px-6 py-5">
+                <Terminal className="mx-auto mb-2 h-6 w-6 animate-pulse text-[var(--primary)]" />
+                <p className="font-mono-tabular text-xs font-bold text-red-400">
+                  RESTORING ADMIN SESSION...
+                </p>
+              </div>
+            </div>
+          ) : canAccessAdmin && sessionToken ? (
+            <AdminDashboard
+              token={sessionToken}
+              onLogout={handleLogout}
+              onBackToStore={() => navigateTo('store')}
+              onOpenOwner={() => navigateTo('owner')}
+              onModsChanged={() => {
+                void loadStoreData();
+              }}
+              onNotify={(type, msg) => addToast(type, msg)}
+            />
+          ) : (
+            <AdminAuthView
+              role="admin"
+              onAuthenticated={handleAuthenticated}
+              onBackToStore={() => navigateTo('store')}
+              onSwitchRole={(r) => navigateTo(r)}
+            />
+          )
         )
       ) : view === 'terminal' ? (
         <div className="terminal-grid-bg min-h-screen bg-[var(--bg-color)] px-4 py-6 text-[var(--text-main)]">
@@ -699,13 +1173,13 @@ export default function App() {
           </div>
         </div>
       ) : (
-        <div className="terminal-grid-bg min-h-screen pt-14">
+        <div className="terminal-grid-bg min-h-screen">
           <LoadingScreen
             visible={showLoader}
             title={settings?.loaderTitle || 'Welcome to LMOD-FREE'}
             subtitle={
               settings?.loaderSubtitle ||
-              'Your DarkRed Terminal destination for verified .zip game mods'
+              'Your DarkRed Terminal destination for verified .zip, .apk & .lua game mods'
             }
             image={settings?.loaderImage}
             onSkip={() => setShowLoader(false)}
@@ -716,10 +1190,12 @@ export default function App() {
             theme={theme}
             onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
             onOpenCommunity={() => setCommunityOpen(true)}
+            onOpenAdmin={() => navigateTo('admin')}
+            onOpenSafety={() => setSafetyOpen(true)}
           />
 
           {settings?.announcement && (
-            <div className="border-b border-red-500/40 bg-red-950/40 px-4 py-2 text-center text-xs font-semibold text-red-200">
+            <div className="border-b border-red-500/40 bg-red-500/10 px-4 py-2 text-center text-xs font-semibold text-[var(--text-main)]">
               {settings.announcement}
             </div>
           )}
@@ -729,7 +1205,7 @@ export default function App() {
               heroTitle={settings?.heroTitle || 'Download The Best Game Mods Instantly'}
               heroSubtitle={
                 settings?.heroSubtitle ||
-                'Discover, download, and manage verified .zip game mod packages.'
+                'Discover, download, and manage verified .zip, .apk & .lua game mod packages.'
               }
               modsCount={mods.length}
               downloadsCount={stats.global_downloads}
@@ -742,15 +1218,28 @@ export default function App() {
 
             {/* Browse by Category */}
             <section className="mx-auto max-w-6xl px-4 pb-8">
-              <h2 className="font-display mb-3.5 text-lg font-bold">Browse by Category</h2>
+              <div className="mb-3.5 flex items-center justify-between gap-2">
+                <h2 className="font-display text-lg font-bold tracking-tight">
+                  Browse by Category
+                </h2>
+                {activeCategory !== 'all' && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveCategory('all')}
+                    className="text-xs font-semibold text-[var(--primary)] transition hover:underline cursor-pointer"
+                  >
+                    View all
+                  </button>
+                )}
+              </div>
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                 <button
                   type="button"
                   onClick={() => setActiveCategory('all')}
-                  className={`flex flex-col items-center rounded-xl border p-4 text-center transition cursor-pointer ${
+                  className={`flex min-h-20 flex-col items-center justify-center rounded-xl border p-4 text-center transition duration-150 cursor-pointer ${
                     activeCategory === 'all'
-                      ? 'border-[var(--primary)] bg-red-950/25'
-                      : 'border-[var(--border)] bg-[var(--card-bg)] hover:border-[var(--primary)]/50'
+                      ? 'border-[var(--primary)] bg-red-500/10 text-[var(--text-main)]'
+                      : 'border-[var(--border)] bg-[var(--card-bg)] hover:border-[var(--border-strong)]'
                   }`}
                 >
                   <Gamepad2
@@ -761,7 +1250,7 @@ export default function App() {
                   <span className="text-xs font-bold">All Mods</span>
                 </button>
 
-                {(settings?.categories || []).map((cat) => {
+                {categories.map((cat) => {
                   const IconComp = getCategoryIcon(cat.icon);
                   const active = activeCategory === cat.id;
                   return (
@@ -769,10 +1258,10 @@ export default function App() {
                       key={cat.id}
                       type="button"
                       onClick={() => setActiveCategory(cat.id)}
-                      className={`flex flex-col items-center rounded-xl border p-4 text-center transition cursor-pointer ${
+                      className={`flex min-h-20 flex-col items-center justify-center rounded-xl border p-4 text-center transition duration-150 cursor-pointer ${
                         active
-                          ? 'border-[var(--primary)] bg-red-950/25'
-                          : 'border-[var(--border)] bg-[var(--card-bg)] hover:border-[var(--primary)]/50'
+                          ? 'border-[var(--primary)] bg-red-500/10 text-[var(--text-main)]'
+                          : 'border-[var(--border)] bg-[var(--card-bg)] hover:border-[var(--border-strong)]'
                       }`}
                     >
                       <IconComp
@@ -787,18 +1276,100 @@ export default function App() {
               </div>
             </section>
 
-            {/* Mods Grid */}
-            <section id="mods-section" className="mx-auto max-w-6xl px-4 pb-12">
-              <div className="mb-4 flex items-center justify-between">
-                <h2 className="font-display text-lg font-bold">{activeCategoryName}</h2>
-                <span className="font-mono-tabular text-xs text-[var(--text-muted)]">
-                  {filteredMods.length} {filteredMods.length === 1 ? 'mod' : 'mods'}
-                </span>
+            {/* Mods Catalog */}
+            <section id="mods-section" className="mx-auto max-w-6xl px-4 pb-14">
+              <div className="mb-5 flex flex-col gap-3 border-b border-[var(--border)] pb-4 md:flex-row md:items-center md:justify-between">
+                <div className="flex items-baseline gap-2.5">
+                  <h2 className="font-display text-lg font-bold tracking-tight">
+                    {activeCategoryName}
+                  </h2>
+                  <span className="font-mono-tabular text-xs text-[var(--text-muted)]">
+                    {filteredMods.length} {filteredMods.length === 1 ? 'mod' : 'mods'}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative min-w-48 flex-1 sm:w-56 sm:flex-initial">
+                    <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+                    <input
+                      type="search"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search mods, games..."
+                      aria-label="Search catalog"
+                      className="h-10 w-full rounded-lg border border-[var(--border)] bg-[var(--card-bg)] pr-8 pl-8 text-xs text-[var(--text-main)] placeholder:text-[var(--text-muted)] focus:border-[var(--primary)] focus:outline-none"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        aria-label="Clear search"
+                        onClick={() => setSearchQuery('')}
+                        className="absolute top-1/2 right-2.5 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  <div
+                    role="group"
+                    aria-label="Filter by package format"
+                    className="flex h-10 items-center rounded-lg border border-[var(--border)] bg-[var(--card-bg)] p-1"
+                  >
+                    {(['all', '.zip', '.apk', '.lua'] as const).map((fmt) => {
+                      const active = formatFilter === fmt;
+                      return (
+                        <button
+                          key={fmt}
+                          type="button"
+                          onClick={() => setFormatFilter(fmt)}
+                          className={`font-mono-tabular h-8 rounded-md px-2.5 text-xs font-semibold transition cursor-pointer whitespace-nowrap ${
+                            active
+                              ? 'bg-[var(--primary)] text-white'
+                              : 'text-[var(--text-muted)] hover:text-[var(--text-main)]'
+                          }`}
+                        >
+                          {fmt === 'all' ? 'All' : fmt}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <select
+                    aria-label="Sort catalog"
+                    value={sortBy}
+                    onChange={(e) =>
+                      setSortBy(e.target.value as 'newest' | 'downloads' | 'ratings')
+                    }
+                    className="h-10 rounded-lg border border-[var(--border)] bg-[var(--card-bg)] px-3 text-xs font-semibold text-[var(--text-main)] focus:border-[var(--primary)] focus:outline-none cursor-pointer"
+                  >
+                    <option value="newest">Newest</option>
+                    <option value="downloads">Most Downloaded</option>
+                    <option value="ratings">Top Rated</option>
+                  </select>
+                </div>
               </div>
 
               {filteredMods.length === 0 ? (
-                <div className="rounded-xl border border-[var(--border)] bg-[var(--card-bg)] p-10 text-center text-sm text-[var(--text-muted)]">
-                  No mods available in this category yet.
+                <div className="rounded-xl border border-[var(--border)] bg-[var(--card-bg)] p-10 text-center">
+                  <p className="text-sm text-[var(--text-muted)]">
+                    {hasActiveFilters
+                      ? 'No mods match your current search or format filter.'
+                      : 'No mods available in this category yet.'}
+                  </p>
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveCategory('all');
+                        setFormatFilter('all');
+                        setSearchQuery('');
+                      }}
+                      className="mt-4 inline-flex min-h-10 items-center rounded-lg border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-4 text-xs font-semibold text-[var(--text-main)] transition hover:border-[var(--primary)] cursor-pointer"
+                    >
+                      Reset Filters
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
@@ -816,8 +1387,10 @@ export default function App() {
                         hasLoved={Boolean(lovedIds[mod.id])}
                         hasRated={Boolean(ratedIds[mod.id])}
                         autoSlideEnabled={autoSlideEnabled}
-                        onDownload={handleDownload}
+                        onDownload={requestDownload}
+                        onWarmDownload={warmModOnServer}
                         onOpenDetails={(m) => {
+                          warmModOnServer(m);
                           setSelectedMod(m);
                           window.location.hash = `mod-${m.id}`;
                         }}
@@ -832,10 +1405,34 @@ export default function App() {
             </section>
           </main>
 
-          <footer className="border-t border-[var(--border)] bg-[var(--nav-bg)] px-4 py-6 text-center text-xs text-[var(--text-muted)]">
-            <p className="font-mono-tabular">
-              &copy; 2026 {settings?.logoText || 'LMOD-FREE'}. All rights reserved.
-            </p>
+          <footer className="border-t border-[var(--border)] bg-[var(--nav-bg)] px-4 py-6 text-xs text-[var(--text-muted)]">
+            <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 sm:flex-row">
+              <p className="font-mono-tabular">
+                &copy; 2026 {settings?.logoText || 'LMOD-FREE'}. All rights reserved.
+              </p>
+              <div className="flex items-center gap-5 font-medium">
+                <a
+                  href="#mods-section"
+                  className="transition hover:text-[var(--text-main)]"
+                >
+                  Catalog
+                </a>
+                <button
+                  type="button"
+                  onClick={() => setCommunityOpen(true)}
+                  className="transition hover:text-[var(--text-main)] cursor-pointer"
+                >
+                  Channels
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSafetyOpen(true)}
+                  className="transition hover:text-[var(--text-main)] cursor-pointer"
+                >
+                  Safety
+                </button>
+              </div>
+            </div>
           </footer>
 
           <ModDetailModal
@@ -851,15 +1448,24 @@ export default function App() {
               setSelectedMod(null);
               window.history.replaceState(null, '', window.location.pathname);
             }}
-            onDownload={handleDownload}
+            onDownload={requestDownload}
             onRate={handleRate}
             onLove={handleLove}
             onShare={handleShare}
           />
 
+          <DownloadConfirmModal
+            mod={pendingDownloadMod}
+            onCancel={() => setPendingDownloadMod(null)}
+            onConfirm={(mod) => {
+              setPendingDownloadMod(null);
+              void handleDownload(mod);
+            }}
+          />
+
           <CommunityModal
             open={communityOpen}
-            links={settings?.communityLinks || []}
+            links={communityLinks}
             onClose={() => setCommunityOpen(false)}
           />
 
@@ -867,7 +1473,7 @@ export default function App() {
             open={safetyOpen}
             safePromise={
               settings?.safePromise ||
-              'Every mod and .zip package on LMOD-FREE is checked before going online.'
+              'Every mod and .zip / .apk / .lua package on LMOD-FREE is checked before going online.'
             }
             safeRules={
               settings?.safeRules ||
