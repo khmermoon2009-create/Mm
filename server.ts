@@ -625,6 +625,7 @@ async function initMongoIfConfigured(): Promise<boolean> {
       console.log(
         `LMOD-FREE connected to MongoDB Atlas (mods=${db.mods.length}, visits=${db.stats.visits}, downloads=${db.stats.global_downloads}).`
       );
+      void ensureUploadsBackedUpToGridFs();
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1108,8 +1109,20 @@ async function warmAllPackagesIntoRam(): Promise<void> {
   }
 }
 
+const activeGridFsTeeWrites = new Set<string>();
+
 function syncZipToGridFsBackground(storedBasename: string, storedPath: string) {
   if (!mongoGridFs || dbBackend !== 'mongodb') return;
+  if (pendingGridFsUploads.has(storedBasename)) return;
+
+  const ext = getPackageExtension(storedBasename);
+  const contentType =
+    ext === '.apk'
+      ? 'application/vnd.android.package-archive'
+      : ext === '.lua'
+      ? 'text/x-lua; charset=utf-8'
+      : 'application/zip';
+
   const task = (async () => {
     try {
       const existing = await mongoGridFs!.find({ filename: storedBasename }).toArray();
@@ -1118,7 +1131,7 @@ function syncZipToGridFsBackground(storedBasename: string, storedPath: string) {
       }
       await new Promise<void>((resolve) => {
         const uploadStream = mongoGridFs!.openUploadStream(storedBasename, {
-          metadata: { contentType: 'application/zip' },
+          metadata: { contentType },
         });
         uploadStream.on('finish', () => resolve());
         uploadStream.on('error', (err) => {
@@ -1136,6 +1149,25 @@ function syncZipToGridFsBackground(storedBasename: string, storedPath: string) {
     pendingGridFsUploads.delete(storedBasename);
   });
   pendingGridFsUploads.set(storedBasename, task);
+}
+
+async function ensureUploadsBackedUpToGridFs(): Promise<void> {
+  if (!mongoGridFs || dbBackend !== 'mongodb') return;
+  for (const mod of db.mods) {
+    const storedName = mod.zipFile?.storedName;
+    if (!storedName || storedName.startsWith('local-idb:')) continue;
+    const safeBasename = path.basename(storedName);
+    const localPath = path.resolve(UPLOADS_DIR, safeBasename);
+    if (!localPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(localPath)) continue;
+    try {
+      const found = await mongoGridFs.find({ filename: safeBasename }).limit(1).toArray();
+      if (found.length === 0) {
+        syncZipToGridFsBackground(safeBasename, localPath);
+      }
+    } catch {
+      // ignore transient check failure
+    }
+  }
 }
 
 interface ChunkUploadSession {
@@ -1199,16 +1231,7 @@ const uploadZipMiddleware = multer({
     const isZip = lower.endsWith('.zip');
     const isApk = lower.endsWith('.apk');
     const isLua = lower.endsWith('.lua');
-    const allowedMimes = [
-      'application/zip',
-      'application/x-zip-compressed',
-      'application/octet-stream',
-      'multipart/x-zip',
-      'application/vnd.android.package-archive',
-      'text/plain',
-      'application/x-lua',
-    ];
-    if (!isZip && !isApk && !isLua && !allowedMimes.includes(file.mimetype)) {
+    if (!isZip && !isApk && !isLua) {
       cb(new Error('Only .zip, .apk, and .lua files are allowed.'));
       return;
     }
@@ -2155,25 +2178,6 @@ async function startServer() {
           return;
         }
 
-        // Compress text .lua payloads transparently over slow connections on full 200 downloads
-        const acceptEncoding = typeof req.headers['accept-encoding'] === 'string' ? req.headers['accept-encoding'] : '';
-        if (!isHeadRequest && entry.br && /\bbr\b/i.test(acceptEncoding)) {
-          res.setHeader('Content-Encoding', 'br');
-          res.setHeader('Vary', 'Accept-Encoding');
-          res.setHeader('Content-Length', String(entry.br.byteLength));
-          res.flushHeaders();
-          res.end(entry.br);
-          return;
-        }
-        if (!isHeadRequest && entry.gz && /\bgzip\b/i.test(acceptEncoding)) {
-          res.setHeader('Content-Encoding', 'gzip');
-          res.setHeader('Vary', 'Accept-Encoding');
-          res.setHeader('Content-Length', String(entry.gz.byteLength));
-          res.flushHeaders();
-          res.end(entry.gz);
-          return;
-        }
-
         res.setHeader('Content-Length', String(totalLen));
         res.flushHeaders();
         if (isHeadRequest) {
@@ -2262,7 +2266,16 @@ async function startServer() {
 
       // Restore from MongoDB GridFS if container restarted on Render
       if (mongoGridFs && dbBackend === 'mongodb') {
-        const files = await mongoGridFs.find({ filename: safeBasename }).limit(1).toArray();
+        let files: Array<{ length?: number; uploadDate?: Date }> = [];
+        try {
+          files = await mongoGridFs.find({ filename: safeBasename }).limit(1).toArray();
+        } catch {
+          res.status(503).json({
+            error: 'Cloud package storage is reconnecting. Please try again in a few seconds.',
+          });
+          return;
+        }
+
         if (files.length > 0) {
           const totalLen = typeof files[0].length === 'number' ? files[0].length : 0;
           const etagValue = `"${safeBasename}-${totalLen}"`;
@@ -2283,9 +2296,18 @@ async function startServer() {
               res.end();
               return;
             }
-            mongoGridFs
-              .openDownloadStreamByName(safeBasename, { start: range.start, end: range.end + 1 })
-              .pipe(res);
+            const gridRangeStream = mongoGridFs.openDownloadStreamByName(safeBasename, {
+              start: range.start,
+              end: range.end + 1,
+            });
+            gridRangeStream.on('error', () => {
+              if (!res.headersSent) res.status(500).end();
+              else res.destroy();
+            });
+            res.on('close', () => {
+              if (!res.writableEnded) gridRangeStream.destroy();
+            });
+            gridRangeStream.pipe(res);
             return;
           }
 
@@ -2302,8 +2324,10 @@ async function startServer() {
           const gridStream = mongoGridFs.openDownloadStreamByName(safeBasename);
           const canWarmDisk =
             resolvedPath.startsWith(UPLOADS_DIR + path.sep) &&
-            !pendingGridFsWarms.has(safeBasename);
-          const tmpPath = `${resolvedPath}.warm`;
+            !pendingGridFsWarms.has(safeBasename) &&
+            !activeGridFsTeeWrites.has(safeBasename);
+          const tmpPath = `${resolvedPath}.${crypto.randomUUID().slice(0, 6)}.warm`;
+          if (canWarmDisk) activeGridFsTeeWrites.add(safeBasename);
           const diskOut = canWarmDisk ? fs.createWriteStream(tmpPath) : null;
           const ramChunks: Buffer[] = [];
           let ramBytes = 0;
@@ -2337,8 +2361,11 @@ async function startServer() {
             }
             if (diskOut) {
               diskOut.end(() => {
-                if (!streamFailed) {
-                  fs.promises.rename(tmpPath, resolvedPath).catch(() => {});
+                activeGridFsTeeWrites.delete(safeBasename);
+                if (!streamFailed && !fs.existsSync(resolvedPath)) {
+                  fs.promises.rename(tmpPath, resolvedPath).catch(() => {
+                    fs.promises.unlink(tmpPath).catch(() => {});
+                  });
                 } else {
                   fs.promises.unlink(tmpPath).catch(() => {});
                 }
@@ -2348,6 +2375,7 @@ async function startServer() {
 
           gridStream.on('error', () => {
             streamFailed = true;
+            activeGridFsTeeWrites.delete(safeBasename);
             if (diskOut) {
               diskOut.destroy();
               fs.promises.unlink(tmpPath).catch(() => {});
@@ -2359,6 +2387,7 @@ async function startServer() {
           res.on('close', () => {
             if (!res.writableEnded) {
               streamFailed = true;
+              activeGridFsTeeWrites.delete(safeBasename);
               gridStream.destroy();
               if (diskOut) {
                 diskOut.destroy();
@@ -2375,6 +2404,10 @@ async function startServer() {
     }
 
     if (isSafeHttpUrl(mod.downloadUrl)) {
+      if (req.method === 'HEAD') {
+        res.status(200).setHeader('X-Download-Mode', 'external-url').end();
+        return;
+      }
       res.redirect(mod.downloadUrl);
       return;
     }
@@ -2388,11 +2421,17 @@ async function startServer() {
       body.zipFile && typeof body.zipFile.storedName === 'string' ? body.zipFile : null;
 
     if (zipFile) {
+      if (zipFile.storedName.startsWith('local-idb:')) {
+        res.status(400).json({
+          error: 'Offline-only packages cannot be published to the online store. Upload with internet enabled.',
+        });
+        return;
+      }
       const candidatePath = path.resolve(UPLOADS_DIR, path.basename(zipFile.storedName));
       const existsLocally =
         candidatePath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(candidatePath);
       if (!existsLocally && dbBackend !== 'mongodb') {
-        res.status(400).json({ error: 'Referenced .zip package does not exist on server.' });
+        res.status(400).json({ error: 'Referenced .zip/.apk/.lua package does not exist on server.' });
         return;
       }
     }
