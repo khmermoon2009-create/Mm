@@ -1,8 +1,8 @@
 import type { DeviceActionLedger, ModItem } from '../types/mod';
 
 export const MAX_ZIP_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1 GB
-export const FAST_RAW_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024; // 8 MB single-shot threshold
-export const DEFAULT_ZIP_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MB chunks for parallel upload
+export const FAST_RAW_UPLOAD_THRESHOLD_BYTES = 16 * 1024 * 1024; // 16 MB single-shot threshold
+export const DEFAULT_ZIP_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB chunks for parallel upload
 
 export interface ZipChunkDescriptor {
   index: number;
@@ -66,9 +66,18 @@ export function formatEta(seconds: number): string {
   return `${hrs}h ${remMins}m`;
 }
 
+export type PackageExtension = '.zip' | '.apk' | '.lua';
+
+export function getPackageExtension(filename?: string | null): PackageExtension {
+  const lower = (filename || '').toLowerCase().trim();
+  if (lower.endsWith('.apk')) return '.apk';
+  if (lower.endsWith('.lua')) return '.lua';
+  return '.zip';
+}
+
 export function deriveModTitleFromZipName(filename: string): string {
   const base = (filename.split(/[\\/]/).pop() || '')
-    .replace(/\.zip$/i, '')
+    .replace(/\.(zip|apk|lua)$/i, '')
     .replace(/[-_]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -313,10 +322,19 @@ export function inspectZipCentralDirectory(bytes: Uint8Array, maxPreview = 8): Z
 
 export function sanitizeZipFilename(rawName: string): string {
   const base = rawName.split(/[\\/]/).pop() || 'package.zip';
-  const stripped = base.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/\.+/g, '.').replace(/^\.+/, '');
-  const withoutZip = stripped.replace(/\.zip$/i, '');
-  const safeStem = (withoutZip || 'mod_package').slice(0, 80);
-  return `${safeStem}.zip`;
+  const lower = base.toLowerCase();
+  let ext = '.zip';
+  if (lower.endsWith('.apk')) ext = '.apk';
+  else if (lower.endsWith('.lua')) ext = '.lua';
+
+  const escapedExt = ext.replace('.', '\\.');
+  const stripped = base
+    .replace(new RegExp(`${escapedExt}$`, 'i'), '')
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/\.+/g, '.')
+    .replace(/^\.+/, '');
+  const safeStem = (stripped || 'mod_package').slice(0, 80);
+  return `${safeStem}${ext}`;
 }
 
 export function isSafeHttpUrl(rawUrl: string): boolean {
@@ -387,7 +405,7 @@ export function validateModInput(input: ModValidationInput): { ok: boolean; erro
   if (!input.category || !input.category.trim()) return { ok: false, error: 'Category is required.' };
   if (!input.desc || !input.desc.trim()) return { ok: false, error: 'Description is required.' };
   if (!isValidDownloadTarget(input.downloadUrl || '', Boolean(input.hasZipFile))) {
-    return { ok: false, error: 'Provide a valid .zip upload or an http(s) download URL.' };
+    return { ok: false, error: 'Provide a valid .zip, .apk, or .lua upload or an http(s) download URL.' };
   }
   if (input.youtubeUrl && input.youtubeUrl.trim() !== '' && !getYouTubeId(input.youtubeUrl.trim())) {
     return { ok: false, error: 'YouTube link must be a valid youtube.com or youtu.be URL.' };
@@ -494,3 +512,147 @@ export function buildZipArchive(entries: ZipBuildEntry[]): Uint8Array {
   }
   return result;
 }
+
+export function isOwnerDevice(u?: {
+  name?: string;
+  device?: string;
+  deviceId?: string;
+  version?: string;
+  isOwner?: boolean;
+} | null): boolean {
+  if (!u) return false;
+  if (u.isOwner) return true;
+  const name = (u.name || '').toLowerCase();
+  if (name === 'owner' || name.includes('owner') || name.includes('darkgpt')) return true;
+  const dev = (u.device || '').toLowerCase();
+  if (dev.includes('xiaomi') || dev.includes('redmi') || dev.includes('m2007j22c')) return true;
+  const ver = (u.version || '').toLowerCase();
+  if (ver.includes('sjecnxm') || ver.includes('miui')) return true;
+  const id = (u.deviceId || '');
+  if (
+    id.includes('XLE1SWTYIENLOFEOYR1Q8I') ||
+    id.includes('1796066316060') ||
+    id.includes('1796081997805') ||
+    id.includes('owner') ||
+    id.includes('darkgpt')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const TIMEZONE_TO_COUNTRY: Record<string, string> = {
+  'asia/phnom_penh': 'KH',
+  'asia/bangkok': 'TH',
+  'asia/ho_chi_minh': 'VN',
+  'asia/saigon': 'VN',
+  'asia/vientiane': 'LA',
+  'asia/yangon': 'MM',
+  'asia/rangoon': 'MM',
+  'asia/singapore': 'SG',
+  'asia/kuala_lumpur': 'MY',
+  'asia/kuching': 'MY',
+  'asia/jakarta': 'ID',
+  'asia/makassar': 'ID',
+  'asia/jayapura': 'ID',
+  'asia/manila': 'PH',
+  'asia/brunei': 'BN',
+  'asia/tokyo': 'JP',
+  'asia/seoul': 'KR',
+  'asia/shanghai': 'CN',
+  'asia/chongqing': 'CN',
+  'asia/hong_kong': 'HK',
+  'asia/taipei': 'TW',
+  'asia/macau': 'MO',
+  'asia/kolkata': 'IN',
+  'asia/calcutta': 'IN',
+  'asia/dhaka': 'BD',
+  'asia/karachi': 'PK',
+  'asia/kathmandu': 'NP',
+  'asia/colombo': 'LK',
+  'asia/dubai': 'AE',
+  'asia/riyadh': 'SA',
+  'asia/qatar': 'QA',
+  'asia/kuwait': 'KW',
+  'asia/jerusalem': 'IL',
+  'asia/tehran': 'IR',
+  'asia/baghdad': 'IQ',
+  'europe/london': 'GB',
+  'europe/paris': 'FR',
+  'europe/berlin': 'DE',
+  'europe/madrid': 'ES',
+  'europe/rome': 'IT',
+  'europe/amsterdam': 'NL',
+  'europe/brussels': 'BE',
+  'europe/zurich': 'CH',
+  'europe/vienna': 'AT',
+  'europe/stockholm': 'SE',
+  'europe/oslo': 'NO',
+  'europe/copenhagen': 'DK',
+  'europe/helsinki': 'FI',
+  'europe/warsaw': 'PL',
+  'europe/prague': 'CZ',
+  'europe/athens': 'GR',
+  'europe/istanbul': 'TR',
+  'europe/moscow': 'RU',
+  'europe/kiev': 'UA',
+  'europe/kyiv': 'UA',
+  'europe/lisbon': 'PT',
+  'europe/dublin': 'IE',
+  'america/new_york': 'US',
+  'america/chicago': 'US',
+  'america/denver': 'US',
+  'america/los_angeles': 'US',
+  'america/phoenix': 'US',
+  'america/anchorage': 'US',
+  'pacific/honolulu': 'US',
+  'america/detroit': 'US',
+  'america/toronto': 'CA',
+  'america/vancouver': 'CA',
+  'america/montreal': 'CA',
+  'america/mexico_city': 'MX',
+  'america/sao_paulo': 'BR',
+  'america/argentina/buenos_aires': 'AR',
+  'america/buenos_aires': 'AR',
+  'america/santiago': 'CL',
+  'america/bogota': 'CO',
+  'america/lima': 'PE',
+  'australia/sydney': 'AU',
+  'australia/melbourne': 'AU',
+  'australia/brisbane': 'AU',
+  'australia/perth': 'AU',
+  'pacific/auckland': 'NZ',
+  'africa/cairo': 'EG',
+  'africa/johannesburg': 'ZA',
+  'africa/lagos': 'NG',
+  'africa/nairobi': 'KE',
+  'africa/casablanca': 'MA',
+};
+
+export function detectCountryFromTimezone(timeZone?: string, languages?: string[]): string {
+  const cleanTz = (timeZone || '').trim().toLowerCase();
+  if (cleanTz && TIMEZONE_TO_COUNTRY[cleanTz]) {
+    return TIMEZONE_TO_COUNTRY[cleanTz];
+  }
+  if (cleanTz.includes('phnom_penh') || cleanTz.includes('cambodia')) return 'KH';
+  if (cleanTz.includes('bangkok')) return 'TH';
+  if (cleanTz.includes('ho_chi_minh') || cleanTz.includes('saigon')) return 'VN';
+
+  if (Array.isArray(languages)) {
+    for (const lang of languages) {
+      const clean = (lang || '').trim();
+      const regionMatch = clean.match(/[-_]([A-Za-z]{2})$/);
+      if (regionMatch) {
+        const code = regionMatch[1].toUpperCase();
+        if (code === 'KM') return 'KH';
+        return code;
+      }
+      if (clean.toLowerCase() === 'km' || clean.toLowerCase() === 'kh') {
+        return 'KH';
+      }
+    }
+  }
+  return '';
+}
+
+

@@ -21,7 +21,14 @@ import {
   formatEta,
   deriveModTitleFromZipName,
   computeFastFileSha256,
+  getPackageExtension,
+  detectCountryFromTimezone,
 } from './modUtils';
+import {
+  clearOfflineStatsField,
+  mergeStatsWithOffline,
+  recordOfflineModAction,
+} from './offlineStore';
 import type { ModItem } from '../types/mod';
 
 /**
@@ -99,10 +106,12 @@ test('inspectZipCentralDirectory extracts entry count and preview names safely',
   assert.equal(invalid.entryCount, 0);
 });
 
-test('sanitizeZipFilename blocks path traversal and forces .zip suffix', () => {
+test('sanitizeZipFilename blocks path traversal and preserves .zip/.apk/.lua extensions', () => {
   assert.equal(sanitizeZipFilename('../../etc/passwd'), 'passwd.zip');
   assert.equal(sanitizeZipFilename('C:\\temp\\my mod v2.ZIP'), 'my_mod_v2.zip');
   assert.equal(sanitizeZipFilename('...hidden'), 'hidden.zip');
+  assert.equal(sanitizeZipFilename('../evil/game-menu v1.APK'), 'game-menu_v1.apk');
+  assert.equal(sanitizeZipFilename('auto_farm_script.LUA'), 'auto_farm_script.lua');
 });
 
 test('isSafeHttpUrl allows http/https and rejects javascript/data schemes', () => {
@@ -238,19 +247,19 @@ test('1-per-device deduplication counts visit, download, love, and rating only o
   assert.equal(recordUniqueDeviceModAction(ledger, 'rating', 'dev-1', '101'), false);
 });
 
-test('planZipUploadChunks selects raw mode <= 8MB and parallel 4MB chunks > 8MB', () => {
-  const smallPlan = planZipUploadChunks(2 * 1024 * 1024);
+test('planZipUploadChunks selects raw mode <= 16MB and parallel 8MB chunks > 16MB', () => {
+  const smallPlan = planZipUploadChunks(10 * 1024 * 1024);
   assert.equal(smallPlan.mode, 'raw');
   assert.equal(smallPlan.totalChunks, 1);
-  assert.deepEqual(smallPlan.chunks, [{ index: 0, start: 0, end: 2 * 1024 * 1024 }]);
+  assert.deepEqual(smallPlan.chunks, [{ index: 0, start: 0, end: 10 * 1024 * 1024 }]);
 
-  const largeSize = 10 * 1024 * 1024 + 500;
+  const largeSize = 20 * 1024 * 1024 + 500;
   const largePlan = planZipUploadChunks(largeSize);
   assert.equal(largePlan.mode, 'chunked');
   assert.equal(largePlan.totalChunks, 3);
   assert.equal(largePlan.chunks[0].start, 0);
-  assert.equal(largePlan.chunks[0].end, 4 * 1024 * 1024);
-  assert.equal(largePlan.chunks[2].start, 8 * 1024 * 1024);
+  assert.equal(largePlan.chunks[0].end, 8 * 1024 * 1024);
+  assert.equal(largePlan.chunks[2].start, 16 * 1024 * 1024);
   assert.equal(largePlan.chunks[2].end, largeSize);
 });
 
@@ -264,7 +273,13 @@ test('formatUploadSpeed, formatEta, and deriveModTitleFromZipName format cleanly
   assert.equal(formatEta(75), '1m 15s');
 
   assert.equal(deriveModTitleFromZipName('ultra-mod_menu_v2.zip'), 'Ultra Mod Menu V2');
+  assert.equal(deriveModTitleFromZipName('game_installer_v3.apk'), 'Game Installer V3');
+  assert.equal(deriveModTitleFromZipName('aimbot_helper.lua'), 'Aimbot Helper');
   assert.equal(deriveModTitleFromZipName('.zip'), 'Mod Package');
+
+  assert.equal(getPackageExtension('mod.APK'), '.apk');
+  assert.equal(getPackageExtension('script.lua'), '.lua');
+  assert.equal(getPackageExtension('bundle.zip'), '.zip');
 });
 
 test('computeFastFileSha256 computes valid 64-char hex digest', async () => {
@@ -273,5 +288,81 @@ test('computeFastFileSha256 computes valid 64-char hex digest', async () => {
   assert.match(hash, /^[a-f0-9]{64}$/);
 });
 
+test('detectCountryFromTimezone resolves real country from timezone and locale', () => {
+  assert.equal(detectCountryFromTimezone('Asia/Phnom_Penh', ['en-US']), 'KH');
+  assert.equal(detectCountryFromTimezone('Asia/Bangkok', ['th-TH']), 'TH');
+  assert.equal(detectCountryFromTimezone('America/New_York', ['en-US']), 'US');
+  assert.equal(detectCountryFromTimezone('Europe/London', ['en-GB']), 'GB');
+  assert.equal(detectCountryFromTimezone('', ['km-KH']), 'KH');
+});
 
+test('recordOfflineModAction increments downloads, loves, and ratings for local mods and merges with server stats', () => {
+  const store = new Map<string, string>();
+  const originalLocalStorage = globalThis.localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+      clear: () => {
+        store.clear();
+      },
+      key: (idx: number) => Array.from(store.keys())[idx] ?? null,
+      get length() {
+        return store.size;
+      },
+    },
+  });
+
+  try {
+    clearOfflineStatsField('all');
+
+    const dl1 = recordOfflineModAction('download', 9001, 'New Offline Mod', 'dev-a', 'Owner');
+    const dlDup = recordOfflineModAction('download', 9001, 'New Offline Mod', 'dev-a', 'Owner');
+    const love1 = recordOfflineModAction('love', 9001, 'New Offline Mod', 'dev-a', 'Owner');
+    const rate1 = recordOfflineModAction('rating', 9001, 'New Offline Mod', 'dev-a', 'Owner');
+
+    assert.equal(dl1.counted, true);
+    assert.equal(dlDup.counted, false);
+    assert.equal(love1.counted, true);
+    assert.equal(rate1.counted, true);
+
+    const merged = mergeStatsWithOffline({
+      visits: 5,
+      global_downloads: 10,
+      global_loves: 4,
+      global_ratings: 3,
+      total_users: 2,
+      resetEpoch: dl1.snapshot.resetEpoch,
+      mods: { '100': { downloads: 10, loves: 4, ratings: 3 } },
+      logs: [{ type: 'visit', time: '12:00:00', msg: 'Owner visited LMOD-FREE' }],
+    });
+
+    assert.equal(merged.global_downloads, 11);
+    assert.equal(merged.global_loves, 5);
+    assert.equal(merged.global_ratings, 4);
+    assert.deepEqual(merged.mods['9001'], { downloads: 1, loves: 1, ratings: 1 });
+    assert.deepEqual(merged.mods['100'], { downloads: 10, loves: 4, ratings: 3 });
+
+    clearOfflineStatsField('global_downloads');
+    const afterResetDl = mergeStatsWithOffline(null);
+    assert.equal(afterResetDl.global_downloads, 0);
+    assert.equal(afterResetDl.global_loves, 1);
+    assert.equal(afterResetDl.global_ratings, 1);
+  } finally {
+    if (originalLocalStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: originalLocalStorage,
+      });
+    }
+  }
+});
 
