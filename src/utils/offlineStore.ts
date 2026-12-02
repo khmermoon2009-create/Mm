@@ -76,6 +76,13 @@ async function inspectPackageHeaderInBrowser(file: File): Promise<{
     throw new Error(`Invalid file header. File must be a genuine ${ext} package.`);
   }
 
+  const fallbackPreview =
+    ext === '.xapk'
+      ? ['manifest.json', 'base.apk']
+      : ext === '.apk'
+      ? ['AndroidManifest.xml', 'classes.dex']
+      : [safeName];
+
   try {
     const tailSize = Math.min(file.size, 70 * 1024);
     const tailStart = Math.max(0, file.size - tailSize);
@@ -84,7 +91,7 @@ async function inspectPackageHeaderInBrowser(file: File): Promise<{
     if (!eocd) {
       return {
         entryCount: 1,
-        entriesPreview: ext === '.apk' ? ['AndroidManifest.xml', 'classes.dex'] : [safeName],
+        entriesPreview: fallbackPreview,
       };
     }
 
@@ -95,7 +102,7 @@ async function inspectPackageHeaderInBrowser(file: File): Promise<{
     ) {
       return {
         entryCount: Math.max(1, eocd.totalEntries),
-        entriesPreview: ext === '.apk' ? ['AndroidManifest.xml', 'classes.dex'] : [safeName],
+        entriesPreview: fallbackPreview,
       };
     }
 
@@ -104,17 +111,12 @@ async function inspectPackageHeaderInBrowser(file: File): Promise<{
     const entriesPreview = parseCentralDirectoryEntries(cdBytes, eocd.totalEntries, 8);
     return {
       entryCount: Math.max(1, eocd.totalEntries),
-      entriesPreview:
-        entriesPreview.length > 0
-          ? entriesPreview
-          : ext === '.apk'
-          ? ['AndroidManifest.xml', 'classes.dex']
-          : [safeName],
+      entriesPreview: entriesPreview.length > 0 ? entriesPreview : fallbackPreview,
     };
   } catch {
     return {
       entryCount: 1,
-      entriesPreview: ext === '.apk' ? ['AndroidManifest.xml', 'classes.dex'] : [safeName],
+      entriesPreview: fallbackPreview,
     };
   }
 }
@@ -280,13 +282,14 @@ export async function saveOfflineMod(payload: Partial<ModItem>): Promise<ModItem
     images: Array.isArray(payload.images) ? payload.images : [],
     author: payload.author || 'Owner',
     version: payload.version || '1.0',
-    size: payload.size || payload.zipFile?.sizeFormatted || 'Local',
+    size: payload.size || payload.zipFile?.sizeFormatted || payload.extraZipFile?.sizeFormatted || 'Local',
     badge: payload.badge,
     features: Array.isArray(payload.features) ? payload.features : [],
     youtubeUrl: payload.youtubeUrl || '',
     videoUrl: payload.videoUrl || '',
     downloadUrl: payload.downloadUrl || '',
     zipFile: payload.zipFile || null,
+    extraZipFile: payload.extraZipFile || null,
   };
 
   const db = await openOfflineDb();
@@ -306,6 +309,9 @@ export async function deleteOfflineMod(id: number): Promise<void> {
     const target = existing.find((m) => m.id === id);
     if (target?.zipFile?.storedName) {
       await deleteLocalPackageBlob(target.zipFile.storedName);
+    }
+    if (target?.extraZipFile?.storedName) {
+      await deleteLocalPackageBlob(target.extraZipFile.storedName);
     }
     const db = await openOfflineDb();
     await new Promise<void>((resolve) => {

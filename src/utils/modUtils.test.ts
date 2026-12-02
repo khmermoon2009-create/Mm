@@ -24,7 +24,9 @@ import {
   computeFastFileSha256,
   getModDownloadFilename,
   getModPackageExtension,
+  getModPackages,
   getPackageExtension,
+  modMatchesFormatFilter,
   detectCountryFromTimezone,
 } from './modUtils';
 import {
@@ -109,11 +111,12 @@ test('inspectZipCentralDirectory extracts entry count and preview names safely',
   assert.equal(invalid.entryCount, 0);
 });
 
-test('sanitizeZipFilename blocks path traversal and preserves .zip/.apk/.lua extensions', () => {
+test('sanitizeZipFilename blocks path traversal and preserves .zip/.apk/.xapk/.lua extensions', () => {
   assert.equal(sanitizeZipFilename('../../etc/passwd'), 'passwd.zip');
   assert.equal(sanitizeZipFilename('C:\\temp\\my mod v2.ZIP'), 'my_mod_v2.zip');
   assert.equal(sanitizeZipFilename('...hidden'), 'hidden.zip');
   assert.equal(sanitizeZipFilename('../evil/game-menu v1.APK'), 'game-menu_v1.apk');
+  assert.equal(sanitizeZipFilename('../evil/game-bundle v2.XAPK'), 'game-bundle_v2.xapk');
   assert.equal(sanitizeZipFilename('auto_farm_script.LUA'), 'auto_farm_script.lua');
 });
 
@@ -277,13 +280,16 @@ test('formatUploadSpeed, formatEta, and deriveModTitleFromZipName format cleanly
 
   assert.equal(deriveModTitleFromZipName('ultra-mod_menu_v2.zip'), 'Ultra Mod Menu V2');
   assert.equal(deriveModTitleFromZipName('game_installer_v3.apk'), 'Game Installer V3');
+  assert.equal(deriveModTitleFromZipName('manok_na_pula_v8.xapk'), 'Manok Na Pula V8');
   assert.equal(deriveModTitleFromZipName('aimbot_helper.lua'), 'Aimbot Helper');
   assert.equal(deriveModTitleFromZipName('.zip'), 'Mod Package');
 
   assert.equal(getPackageExtension('mod.APK'), '.apk');
+  assert.equal(getPackageExtension('bundle.XAPK'), '.xapk');
   assert.equal(getPackageExtension('script.lua'), '.lua');
   assert.equal(getPackageExtension('bundle.zip'), '.zip');
   assert.equal(getPackageExtension('https://cdn.example.com/menu.apk?dl=1#v2'), '.apk');
+  assert.equal(getPackageExtension('https://cdn.example.com/full_pack.xapk?dl=1#v2'), '.xapk');
   assert.equal(getPackageExtension('https://raw.example.com/aim.lua?token=abc'), '.lua');
 
   assert.equal(
@@ -303,6 +309,13 @@ test('formatUploadSpeed, formatEta, and deriveModTitleFromZipName format cleanly
   assert.equal(
     getModPackageExtension({
       zipFile: null,
+      downloadUrl: 'https://cdn.example.com/mods/bundle.xapk?dl=1',
+    }),
+    '.xapk'
+  );
+  assert.equal(
+    getModPackageExtension({
+      zipFile: null,
       downloadUrl: 'https://mediafire.com/file/abc123',
     }),
     null
@@ -315,6 +328,72 @@ test('formatUploadSpeed, formatEta, and deriveModTitleFromZipName format cleanly
     }),
     'aimbot_v2.lua'
   );
+  assert.equal(
+    getModDownloadFilename({
+      title: 'Full Pack',
+      zipFile: null,
+      downloadUrl: 'https://cdn.example.com/packs/pula%20v8.xapk?dl=1',
+    }),
+    'pula_v8.xapk'
+  );
+});
+
+test('getModPackages and modMatchesFormatFilter handle dual .apk + .xapk mods cleanly', () => {
+  const apkMeta = {
+    storedName: 'pula_v8.apk',
+    originalName: 'Manok_Na_Pula_v8.apk',
+    sizeBytes: 120_000_000,
+    sizeFormatted: '114.44 MB',
+    sha256: 'a'.repeat(64),
+    entryCount: 400,
+    entriesPreview: ['AndroidManifest.xml'],
+    uploadedAt: 1_700_000_000_000,
+  };
+  const xapkMeta = {
+    storedName: 'pula_v8.xapk',
+    originalName: 'Manok_Na_Pula_v8.xapk',
+    sizeBytes: 240_000_000,
+    sizeFormatted: '228.88 MB',
+    sha256: 'b'.repeat(64),
+    entryCount: 12,
+    entriesPreview: ['manifest.json'],
+    uploadedAt: 1_700_000_000_100,
+  };
+
+  // Dual package with .xapk primary and .apk extra
+  const dualMod = {
+    zipFile: xapkMeta,
+    extraZipFile: apkMeta,
+    downloadUrl: '/api/mods/1/download',
+  };
+  const pkgs = getModPackages(dualMod);
+  assert.equal(pkgs.all.length, 2);
+  assert.equal(pkgs.apk?.originalName, 'Manok_Na_Pula_v8.apk');
+  assert.equal(pkgs.xapk?.originalName, 'Manok_Na_Pula_v8.xapk');
+
+  assert.equal(modMatchesFormatFilter(dualMod, 'all'), true);
+  assert.equal(modMatchesFormatFilter(dualMod, '.apk'), true);
+  assert.equal(modMatchesFormatFilter(dualMod, '.xapk'), true);
+  assert.equal(modMatchesFormatFilter(dualMod, '.zip'), false);
+  assert.equal(modMatchesFormatFilter(dualMod, '.lua'), false);
+
+  // Single .xapk mod must NOT match .apk filter
+  const singleXapkMod = {
+    zipFile: xapkMeta,
+    extraZipFile: null,
+    downloadUrl: 'https://cdn.example.com/pula.xapk',
+  };
+  assert.equal(modMatchesFormatFilter(singleXapkMod, '.xapk'), true);
+  assert.equal(modMatchesFormatFilter(singleXapkMod, '.apk'), false);
+
+  // External single .xapk URL must NOT match .apk filter
+  const externalXapkMod = {
+    zipFile: null,
+    extraZipFile: null,
+    downloadUrl: 'https://cdn.example.com/pula.xapk?dl=1',
+  };
+  assert.equal(modMatchesFormatFilter(externalXapkMod, '.xapk'), true);
+  assert.equal(modMatchesFormatFilter(externalXapkMod, '.apk'), false);
 });
 
 test('computeFastFileSha256 computes valid 64-char hex digest', async () => {
@@ -393,6 +472,10 @@ test('recordOfflineModAction increments downloads, loves, and ratings for local 
     assert.equal(
       ensureHttpsUrl('http://cdn.example.com/mod.apk', 'https:'),
       'https://cdn.example.com/mod.apk'
+    );
+    assert.equal(
+      ensureHttpsUrl('http://cdn.example.com/mod.xapk', 'https:'),
+      'https://cdn.example.com/mod.xapk'
     );
     assert.equal(
       ensureHttpsUrl('http://localhost:3000/api/mods/1/download', 'https:'),
