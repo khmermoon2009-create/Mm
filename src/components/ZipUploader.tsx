@@ -23,6 +23,7 @@ import {
   formatUploadSpeed,
   getPackageExtension,
   isZipMagicBytes,
+  normalizePackageFilename,
 } from '../utils/modUtils';
 import {
   deleteLocalPackageBlob,
@@ -107,7 +108,8 @@ export function ZipUploader({
   async function handleFile(file: File) {
     setError(null);
 
-    const lowerName = file.name.toLowerCase();
+    const normalizedName = normalizePackageFilename(file.name) || file.name;
+    const lowerName = normalizedName.toLowerCase();
     const isZip = lowerName.endsWith('.zip');
     const isApk = lowerName.endsWith('.apk');
     const isXapk = lowerName.endsWith('.xapk');
@@ -155,7 +157,7 @@ export function ZipUploader({
       effectiveLocalOnly ||
       (!forceOnlineMode && typeof navigator !== 'undefined' && navigator.onLine === false);
 
-    setActiveFileName(file.name);
+    setActiveFileName(normalizedName);
     setUploadingState(true);
     setProgressInfo({
       percent: 0,
@@ -182,7 +184,7 @@ export function ZipUploader({
       (info) => {
         setProgressInfo(info);
       },
-      { signal: controller.signal }
+      { signal: controller.signal, filename: normalizedName }
     );
 
     if (abortRef.current === controller) {
@@ -241,9 +243,8 @@ export function ZipUploader({
   const acceptAttr = [
     ...acceptExtensions,
     ...(acceptExtensions.includes('.zip') ? ['application/zip'] : []),
-    ...(acceptExtensions.includes('.apk') || acceptExtensions.includes('.xapk')
-      ? ['application/vnd.android.package-archive', 'application/octet-stream']
-      : ['application/octet-stream']),
+    ...(acceptExtensions.includes('.apk') ? ['application/vnd.android.package-archive'] : []),
+    ...(acceptExtensions.includes('.xapk') ? ['application/octet-stream'] : ['application/octet-stream']),
     ...(acceptExtensions.includes('.lua') ? ['text/plain', 'text/x-lua'] : []),
   ].join(',');
 
