@@ -7,7 +7,7 @@ import type {
   UserDevice,
   ZipPackageMeta,
 } from '../types/mod';
-import { computeFastFileSha256, planZipUploadChunks } from '../utils/modUtils';
+import { computeFastFileSha256, normalizePackageFilename, planZipUploadChunks } from '../utils/modUtils';
 import {
   clearOfflineStatsField,
   deleteOfflineMod,
@@ -643,9 +643,10 @@ export async function uploadZipWithProgress(
   token: string,
   file: File,
   onProgress: (progress: ZipUploadProgress) => void,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; filename?: string }
 ): Promise<ZipUploadResult> {
   const signal = options?.signal;
+  const uploadFilename = normalizePackageFilename(options?.filename || file.name) || file.name;
   const totalBytes = file.size;
 
   const emitProgress = (
@@ -747,7 +748,7 @@ export async function uploadZipWithProgress(
             token,
             file,
             {
-              'X-File-Name': encodeURIComponent(file.name),
+              'X-File-Name': encodeURIComponent(uploadFilename),
             },
             (loaded) => updateThroughput(loaded, 'uploading', loaded >= totalBytes),
             registerXhr,
@@ -797,7 +798,7 @@ export async function uploadZipWithProgress(
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({
-        filename: file.name,
+        filename: uploadFilename,
         sizeBytes: totalBytes,
         chunkSize: plan.chunkSize,
       }),
