@@ -47,6 +47,7 @@ import {
   getPackageExtension,
   isSafeHttpUrl,
   modMatchesFormatFilter,
+  sanitizeZipFilename,
   type PackageExtension,
 } from './utils/modUtils';
 import {
@@ -787,7 +788,7 @@ export default function App() {
       primary ||
       extra;
     const isFilePackage = Boolean(selectedPkg);
-    const targetFilename = selectedPkg?.originalName || `${mod.title}.zip`;
+    const targetFilename = sanitizeZipFilename(selectedPkg?.originalName || `${mod.title}.zip`);
 
     if (!isFilePackage && !isSafeHttpUrl(mod.downloadUrl)) {
       addToast('error', 'No valid package or download link is attached.');
@@ -829,7 +830,12 @@ export default function App() {
             addToast('error', 'Local offline file was removed from device storage.');
             return;
           }
-          const blobUrl = URL.createObjectURL(localBlob);
+          const safeBlob =
+            getPackageExtension(targetFilename) === '.xapk' &&
+            localBlob.type === 'application/vnd.android.package-archive'
+              ? localBlob.slice(0, localBlob.size, 'application/octet-stream')
+              : localBlob;
+          const blobUrl = URL.createObjectURL(safeBlob);
           downloadBlobUrlRef.current = blobUrl;
           triggerBrowserFileSave(blobUrl, targetFilename);
           addToast('download', `Downloaded ${targetFilename} (Offline)`);
