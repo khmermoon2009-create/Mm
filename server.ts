@@ -8,7 +8,6 @@ import type { NextFunction, Request, Response } from 'express';
 import { GridFSBucket, MongoClient } from 'mongodb';
 import type { Collection, Db } from 'mongodb';
 import multer from 'multer';
-import { createServer as createViteServer } from 'vite';
 import type {
   CommunityLink,
   ModItem,
@@ -25,8 +24,10 @@ import {
   findZipEocd,
   formatFileSize,
   getPackageExtension,
+  getPackageMimeType,
   isSafeHttpUrl,
   isZipMagicBytes,
+  normalizePackageFilename,
   parseCentralDirectoryEntries,
   recordUniqueDeviceModAction,
   recordUniqueDeviceVisit,
@@ -36,7 +37,21 @@ import {
 } from './src/utils/modUtils.ts';
 import type { ZipBuildEntry } from './src/utils/modUtils.ts';
 
-const PORT = Number(process.env.PORT || 3000);
+function resolveServerPort(): number {
+  const portArgIdx = process.argv.findIndex((arg) => arg === '--port' || arg === '-p');
+  if (portArgIdx !== -1 && process.argv[portArgIdx + 1]) {
+    const parsed = Number(process.argv[portArgIdx + 1]);
+    if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+  }
+  const eqPortArg = process.argv.find((arg) => arg.startsWith('--port='));
+  if (eqPortArg) {
+    const parsed = Number(eqPortArg.slice('--port='.length));
+    if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+  }
+  return Number(process.env.PORT || 3000);
+}
+
+const PORT = resolveServerPort();
 const ROOT_DIR = process.cwd();
 const DEFAULT_LOCAL_DATA_DIR = path.resolve(ROOT_DIR, 'data');
 
@@ -549,6 +564,11 @@ async function initMongoIfConfigured(): Promise<boolean> {
         retryWrites: true,
         retryReads: true,
       });
+      mongoClient.on('error', (err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        lastMongoError = msg;
+        console.warn('MongoDB client error (non-fatal):', msg);
+      });
       await mongoClient.connect();
       mongoDb = mongoClient.db('gm_mod');
       mongoStateColl = mongoDb.collection<MongoGlobalStateDoc>('lmod_state');
@@ -1038,6 +1058,12 @@ function warmGridFsToDiskBackground(safeBasename: string, resolvedPath: string):
 
   const task = new Promise<void>((resolve) => {
     const tmpPath = `${resolvedPath}.warm`;
+    let settled = false;
+    const finishOnce = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
     try {
       const diskOut = fs.createWriteStream(tmpPath);
       const gridStream = mongoGridFs!.openDownloadStreamByName(safeBasename);
@@ -1054,25 +1080,31 @@ function warmGridFsToDiskBackground(safeBasename: string, resolvedPath: string):
         }
       });
       gridStream.on('error', () => {
+        if (!diskOut.destroyed) diskOut.destroy();
         fs.promises.unlink(tmpPath).catch(() => {});
-        resolve();
+        finishOnce();
       });
       diskOut.on('error', () => {
+        if (!gridStream.destroyed) gridStream.destroy();
         fs.promises.unlink(tmpPath).catch(() => {});
-        resolve();
+        finishOnce();
       });
       diskOut.on('finish', () => {
+        if (settled) {
+          fs.promises.unlink(tmpPath).catch(() => {});
+          return;
+        }
         if (totalMem > 0 && chunks.length > 0) {
           setHotPackage(safeBasename, Buffer.concat(chunks, totalMem), Date.now());
         }
         fs.promises
           .rename(tmpPath, resolvedPath)
           .catch(() => {})
-          .finally(() => resolve());
+          .finally(() => finishOnce());
       });
       gridStream.pipe(diskOut);
     } catch {
-      resolve();
+      finishOnce();
     }
   }).finally(() => {
     pendingGridFsWarms.delete(safeBasename);
@@ -1122,12 +1154,7 @@ function syncZipToGridFsBackground(storedBasename: string, storedPath: string) {
   if (pendingGridFsUploads.has(storedBasename)) return;
 
   const ext = getPackageExtension(storedBasename);
-  const contentType =
-    ext === '.apk' || ext === '.xapk'
-      ? 'application/vnd.android.package-archive'
-      : ext === '.lua'
-      ? 'text/x-lua; charset=utf-8'
-      : 'application/zip';
+  const contentType = getPackageMimeType(ext);
 
   const task = (async () => {
     try {
@@ -1235,7 +1262,7 @@ const uploadZipMiddleware = multer({
     files: 1,
   },
   fileFilter: (_req, file, cb) => {
-    const lower = file.originalname.toLowerCase();
+    const lower = normalizePackageFilename(file.originalname).toLowerCase();
     const isZip = lower.endsWith('.zip');
     const isApk = lower.endsWith('.apk');
     const isXapk = lower.endsWith('.xapk');
@@ -1318,6 +1345,7 @@ function collectRenderProjectEntries(): ZipBuildEntry[] {
     'package-lock.json',
     'render.yaml',
     '.npmrc',
+    '.node-version',
     '.env.example',
     '.gitignore',
     'index.html',
@@ -1377,7 +1405,11 @@ function collectRenderProjectEntries(): ZipBuildEntry[] {
 }
 
 async function startServer() {
-  await initMongoIfConfigured();
+  // Connect MongoDB with a bounded startup wait so port binding is never blocked by slow DNS/network
+  await Promise.race([
+    initMongoIfConfigured().catch(() => false),
+    new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+  ]);
 
   const app = express();
   app.set('trust proxy', 1);
@@ -1670,7 +1702,7 @@ async function startServer() {
   // .zip Upload (Fast Raw, Parallel Chunked & Multipart) & Streaming Download
   // ==========================================
   function isAllowedPackageFile(name: string): boolean {
-    const lower = name.toLowerCase();
+    const lower = normalizePackageFilename(name).toLowerCase();
     return (
       lower.endsWith('.zip') ||
       lower.endsWith('.apk') ||
@@ -2162,12 +2194,7 @@ async function startServer() {
       const resolvedPath = path.resolve(UPLOADS_DIR, safeBasename);
       const downloadFilename = sanitizeZipFilename(targetPackage.originalName || `${mod.title}.zip`);
       const ext = getPackageExtension(downloadFilename);
-      const mimeType =
-        ext === '.apk' || ext === '.xapk'
-          ? 'application/vnd.android.package-archive'
-          : ext === '.lua'
-          ? 'text/x-lua; charset=utf-8'
-          : 'application/zip';
+      const mimeType = getPackageMimeType(ext);
 
       req.socket?.setNoDelay(true);
 
@@ -2379,6 +2406,14 @@ async function startServer() {
           const tmpPath = `${resolvedPath}.${crypto.randomUUID().slice(0, 6)}.warm`;
           if (canWarmDisk) activeGridFsTeeWrites.add(safeBasename);
           const diskOut = canWarmDisk ? fs.createWriteStream(tmpPath) : null;
+          let diskOutFailed = false;
+          if (diskOut) {
+            diskOut.on('error', () => {
+              diskOutFailed = true;
+              activeGridFsTeeWrites.delete(safeBasename);
+              fs.promises.unlink(tmpPath).catch(() => {});
+            });
+          }
           const ramChunks: Buffer[] = [];
           let ramBytes = 0;
           let streamFailed = false;
@@ -2392,7 +2427,7 @@ async function startServer() {
             if (!ok) {
               gridStream.pause();
             }
-            if (diskOut && !diskOut.destroyed) {
+            if (diskOut && !diskOutFailed && !diskOut.destroyed) {
               diskOut.write(chunk);
             }
             if (ramBytes >= 0 && ramBytes + chunk.byteLength <= HOT_PACKAGE_MAX_FILE_BYTES) {
@@ -2410,16 +2445,21 @@ async function startServer() {
               setHotPackage(safeBasename, Buffer.concat(ramChunks, ramBytes), Date.now());
             }
             if (diskOut) {
-              diskOut.end(() => {
+              if (diskOutFailed || diskOut.destroyed) {
                 activeGridFsTeeWrites.delete(safeBasename);
-                if (!streamFailed && !fs.existsSync(resolvedPath)) {
-                  fs.promises.rename(tmpPath, resolvedPath).catch(() => {
+                fs.promises.unlink(tmpPath).catch(() => {});
+              } else {
+                diskOut.end(() => {
+                  activeGridFsTeeWrites.delete(safeBasename);
+                  if (!streamFailed && !diskOutFailed && !fs.existsSync(resolvedPath)) {
+                    fs.promises.rename(tmpPath, resolvedPath).catch(() => {
+                      fs.promises.unlink(tmpPath).catch(() => {});
+                    });
+                  } else {
                     fs.promises.unlink(tmpPath).catch(() => {});
-                  });
-                } else {
-                  fs.promises.unlink(tmpPath).catch(() => {});
-                }
-              });
+                  }
+                });
+              }
             }
           });
 
@@ -2497,8 +2537,14 @@ async function startServer() {
 
     const body = req.body || {};
     const slot: 'primary' | 'extra' = body.slot === 'extra' ? 'extra' : 'primary';
-    const zipFile: ZipPackageMeta | null =
+    const rawZipFile: ZipPackageMeta | null =
       body.zipFile && typeof body.zipFile.storedName === 'string' ? body.zipFile : null;
+    const zipFile: ZipPackageMeta | null = rawZipFile
+      ? {
+          ...rawZipFile,
+          originalName: sanitizeZipFilename(rawZipFile.originalName || rawZipFile.storedName),
+        }
+      : null;
 
     if (slot === 'primary' && !zipFile) {
       res.status(400).json({ error: 'Valid .zip, .apk, .xapk, or .lua package metadata is required.' });
@@ -2570,10 +2616,22 @@ async function startServer() {
 
   app.post('/api/mods', requireAdmin, (req, res) => {
     const body = req.body || {};
-    let zipFile: ZipPackageMeta | null =
+    const rawPrimary: ZipPackageMeta | null =
       body.zipFile && typeof body.zipFile.storedName === 'string' ? body.zipFile : null;
-    let extraZipFile: ZipPackageMeta | null =
+    const rawExtra: ZipPackageMeta | null =
       body.extraZipFile && typeof body.extraZipFile.storedName === 'string' ? body.extraZipFile : null;
+    let zipFile: ZipPackageMeta | null = rawPrimary
+      ? {
+          ...rawPrimary,
+          originalName: sanitizeZipFilename(rawPrimary.originalName || rawPrimary.storedName),
+        }
+      : null;
+    let extraZipFile: ZipPackageMeta | null = rawExtra
+      ? {
+          ...rawExtra,
+          originalName: sanitizeZipFilename(rawExtra.originalName || rawExtra.storedName),
+        }
+      : null;
 
     if (!zipFile && extraZipFile) {
       zipFile = extraZipFile;
@@ -3305,8 +3363,12 @@ async function startServer() {
   // ==========================================
   // Vite Middleware (Dev) or Static Dist (Prod / Render)
   // ==========================================
-  const isProd = process.env.NODE_ENV === 'production';
+  const hasProdBuild = fs.existsSync(path.resolve(ROOT_DIR, 'dist', 'index.html'));
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    (Boolean(process.env.RENDER) && hasProdBuild);
   if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -3368,7 +3430,13 @@ async function startServer() {
     console.log(
       `LMOD-FREE server running at http://0.0.0.0:${PORT} [db=${dbBackend}, persistent=${dbBackend === 'mongodb' || HAS_PERSISTENT_DISK}, dataDir=${DATA_DIR}]`
     );
-    void warmAllPackagesIntoRam();
+    void warmAllPackagesIntoRam().catch(() => {});
+  });
+  server.on('error', (err: NodeJS.ErrnoException) => {
+    console.error(`HTTP server error on port ${PORT}:`, err?.message || err);
+    if (err?.code === 'EADDRINUSE') {
+      process.exit(1);
+    }
   });
   // Allow large 1 GB .zip uploads without premature HTTP socket timeout and keep sockets warm for parallel Range streams
   server.requestTimeout = 0;
@@ -3411,4 +3479,15 @@ async function startServer() {
   process.once('SIGINT', () => void handleGracefulShutdown('SIGINT'));
 }
 
-startServer();
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection (caught):', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception (caught):', err);
+});
+
+startServer().catch((err) => {
+  console.error('Fatal startup error:', err);
+  process.exit(1);
+});
