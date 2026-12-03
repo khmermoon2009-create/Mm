@@ -26,7 +26,9 @@ import {
   getModPackageExtension,
   getModPackages,
   getPackageExtension,
+  getPackageMimeType,
   modMatchesFormatFilter,
+  normalizePackageFilename,
   detectCountryFromTimezone,
 } from './modUtils';
 import {
@@ -117,7 +119,17 @@ test('sanitizeZipFilename blocks path traversal and preserves .zip/.apk/.xapk/.l
   assert.equal(sanitizeZipFilename('...hidden'), 'hidden.zip');
   assert.equal(sanitizeZipFilename('../evil/game-menu v1.APK'), 'game-menu_v1.apk');
   assert.equal(sanitizeZipFilename('../evil/game-bundle v2.XAPK'), 'game-bundle_v2.xapk');
+  assert.equal(sanitizeZipFilename('mod.xapk.apk'), 'mod.xapk');
+  assert.equal(sanitizeZipFilename('Manok Na Pula v8.XAPK.apk'), 'Manok_Na_Pula_v8.xapk');
+  assert.equal(sanitizeZipFilename('mod.xapk.zip'), 'mod.xapk');
   assert.equal(sanitizeZipFilename('auto_farm_script.LUA'), 'auto_farm_script.lua');
+
+  assert.equal(normalizePackageFilename('mod.xapk.apk'), 'mod.xapk');
+  assert.equal(getPackageExtension('mod.xapk.apk'), '.xapk');
+  assert.equal(getPackageMimeType('.apk'), 'application/vnd.android.package-archive');
+  assert.equal(getPackageMimeType('.xapk'), 'application/octet-stream');
+  assert.equal(getPackageMimeType('mod.xapk.apk'), 'application/octet-stream');
+  assert.equal(getPackageMimeType('.zip'), 'application/zip');
 });
 
 test('isSafeHttpUrl allows http/https and rejects javascript/data schemes', () => {

@@ -68,12 +68,35 @@ export function formatEta(seconds: number): string {
 
 export type PackageExtension = '.zip' | '.apk' | '.xapk' | '.lua';
 
+export function normalizePackageFilename(rawName?: string | null): string {
+  const trimmed = (rawName || '').trim();
+  if (!trimmed) return '';
+  return trimmed.replace(/\.xapk\.(apk|zip)$/i, '.xapk');
+}
+
 export function getPackageExtension(filename?: string | null): PackageExtension {
-  const clean = (filename || '').split(/[?#]/)[0].toLowerCase().trim();
+  const clean = normalizePackageFilename((filename || '').split(/[?#]/)[0])
+    .toLowerCase()
+    .trim();
   if (clean.endsWith('.xapk')) return '.xapk';
   if (clean.endsWith('.apk')) return '.apk';
   if (clean.endsWith('.lua')) return '.lua';
   return '.zip';
+}
+
+export function getPackageMimeType(filenameOrExt?: string | null): string {
+  const ext =
+    filenameOrExt === '.zip' ||
+    filenameOrExt === '.apk' ||
+    filenameOrExt === '.xapk' ||
+    filenameOrExt === '.lua'
+      ? filenameOrExt
+      : getPackageExtension(filenameOrExt);
+
+  if (ext === '.apk') return 'application/vnd.android.package-archive';
+  if (ext === '.xapk') return 'application/octet-stream';
+  if (ext === '.lua') return 'text/x-lua; charset=utf-8';
+  return 'application/zip';
 }
 
 export function getModPackages(
@@ -395,7 +418,7 @@ export function inspectZipCentralDirectory(bytes: Uint8Array, maxPreview = 8): Z
 }
 
 export function sanitizeZipFilename(rawName: string): string {
-  const base = rawName.split(/[\\/]/).pop() || 'package.zip';
+  const base = normalizePackageFilename(rawName.split(/[\\/]/).pop() || 'package.zip');
   const lower = base.toLowerCase();
   let ext = '.zip';
   if (lower.endsWith('.xapk')) ext = '.xapk';
