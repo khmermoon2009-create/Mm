@@ -12,6 +12,7 @@ import {
   clearOfflineStatsField,
   deleteOfflineMod,
   getOfflineMods,
+  getOfflineStatsSnapshot,
   isLocalOfflinePackage,
   mergeStatsWithOffline,
   recordOfflineModAction,
@@ -190,9 +191,38 @@ export async function recordModStatActionApi(params: {
 }
 
 export async function fetchTerminalStatus(): Promise<TerminalStatusResponse> {
-  const res = await fetch('/api/terminal', { cache: 'no-store' });
-  if (!res.ok) throw new Error('Failed to load terminal status');
-  return res.json();
+  const [offlineMods, offlineStats] = await Promise.all([
+    getOfflineMods(),
+    Promise.resolve(getOfflineStatsSnapshot()),
+  ]);
+
+  try {
+    const res = await fetch('/api/terminal', { cache: 'no-store' });
+    if (!res.ok) throw new Error('Failed to load terminal status');
+    const serverData = (await res.json()) as TerminalStatusResponse;
+    return {
+      ...serverData,
+      downloads: (serverData.downloads || 0) + offlineStats.global_downloads,
+      loves: (serverData.loves || 0) + offlineStats.global_loves,
+      ratings: (serverData.ratings || 0) + offlineStats.global_ratings,
+      modsCount: (serverData.modsCount || 0) + offlineMods.length,
+      logs: [...offlineStats.logs, ...(serverData.logs || [])].slice(0, 60),
+    };
+  } catch {
+    return {
+      onlineCount: 0,
+      totalDevices: 0,
+      dbBackend: 'local',
+      uptimeSec: 0,
+      visits: 0,
+      downloads: offlineStats.global_downloads,
+      loves: offlineStats.global_loves,
+      ratings: offlineStats.global_ratings,
+      modsCount: offlineMods.length,
+      onlineDevices: [],
+      logs: [...offlineStats.logs].slice(0, 60),
+    };
+  }
 }
 
 export async function heartbeatDevice(userRecordId: string): Promise<{ ok: boolean; blocked?: boolean }> {
