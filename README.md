@@ -1,20 +1,8 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# LMOD-FREE — DarkRed Terminal Game Mods
 
-# Run and deploy your AI Studio app
+## Deploy on Render
 
-This contains everything you need to run your app locally.
-
-View your app in AI Studio: https://ai.studio/apps/3687d9a7-86e4-4ec1-b401-4903b038a199
-
-## Run Locally
-
-**Prerequisites:**  Node.js
-
-
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+- Runtime: Node (`>=22.18.0`, pinned via `.node-version`)
+- Build Command: `npm install --include=dev --legacy-peer-deps && npm run build`
+- Start Command: `npm start`
+- Health Check Path: `/api/health`
