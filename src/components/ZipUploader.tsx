@@ -22,6 +22,7 @@ import {
   formatFileSize,
   formatUploadSpeed,
   getPackageExtension,
+  getPackageMimeType,
   isZipMagicBytes,
   normalizePackageFilename,
 } from '../utils/modUtils';
@@ -116,14 +117,15 @@ export function ZipUploader({
     setError(null);
 
     const normalizedName = normalizePackageFilename(file.name) || file.name;
+    const normalizedExt = getPackageExtension(normalizedName);
+    const expectedMime = getPackageMimeType(normalizedExt);
+    const needsBinaryMimeFix =
+      normalizedExt === '.xapk'
+        ? file.type !== expectedMime
+        : normalizedExt !== '.lua' && (!file.type || file.type.startsWith('text/'));
     const cleanFile =
-      normalizedName !== file.name
-        ? new File([file], normalizedName, {
-            type:
-              normalizedName.toLowerCase().endsWith('.xapk')
-                ? 'application/octet-stream'
-                : file.type,
-          })
+      normalizedName !== file.name || needsBinaryMimeFix
+        ? new File([file], normalizedName, { type: expectedMime })
         : file;
 
     const lowerName = cleanFile.name.toLowerCase();
@@ -217,7 +219,7 @@ export function ZipUploader({
     // Automatic no-internet fallback ONLY when device is actually offline and not editing an online mod
     const isDeviceOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
     if ((!res.ok || !res.zipFile) && isDeviceOffline && !forceOnlineMode) {
-      await saveLocallyWithoutInternet(file);
+      await saveLocallyWithoutInternet(cleanFile);
       setUploadingState(false);
       return;
     }
