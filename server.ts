@@ -2047,6 +2047,10 @@ async function startServer() {
       res.status(404).json({ error: 'Mod not found.' });
       return;
     }
+    if (mod.disableDownload) {
+      res.status(403).json({ error: `Download for "${mod.title}" has been disabled.` });
+      return;
+    }
 
     const rawFormat = typeof req.query.format === 'string' ? req.query.format.trim().toLowerCase() : '';
     const requestedExt = rawFormat
@@ -2611,6 +2615,7 @@ async function startServer() {
         downloadUrl: finalDownloadUrl,
         zipFile,
         extraZipFile,
+        disableDownload: Boolean(body.disableDownload),
       };
 
       if (previousZipName && previousZipName !== zipFile?.storedName) {
@@ -2648,6 +2653,7 @@ async function startServer() {
       downloadUrl: zipFile || extraZipFile ? `/api/mods/${newId}/download` : String(body.downloadUrl).trim(),
       zipFile,
       extraZipFile,
+      disableDownload: Boolean(body.disableDownload),
     };
 
     db.mods.unshift(newMod);
@@ -2663,6 +2669,26 @@ async function startServer() {
     saveDb();
 
     res.json({ ok: true, mod: newMod });
+  });
+
+  app.post('/api/mods/:id/toggle-download', requireAdmin, (req, res) => {
+    const id = Number(req.params.id);
+    const idx = db.mods.findIndex((m) => m.id === id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Mod not found.' });
+      return;
+    }
+    const nextDisabled = !Boolean(db.mods[idx].disableDownload);
+    db.mods[idx] = {
+      ...db.mods[idx],
+      disableDownload: nextDisabled,
+    };
+    pushLog(
+      'upload',
+      `${nextDisabled ? 'Disabled' : 'Enabled'} download for "${db.mods[idx].title}"`
+    );
+    saveDb({ mods: true, state: true });
+    res.json({ ok: true, mod: db.mods[idx], disableDownload: nextDisabled });
   });
 
   app.delete('/api/mods/:id', requireAdmin, (req, res) => {
