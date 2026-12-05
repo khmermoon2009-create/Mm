@@ -447,6 +447,49 @@ export async function saveModApi(
   }
 }
 
+export async function toggleModDownloadApi(
+  token: string,
+  mod: ModItem
+): Promise<{ ok: boolean; mod?: ModItem; error?: string }> {
+  const nextDisabled = !Boolean(mod.disableDownload);
+  const isLocalMod =
+    isLocalOfflinePackage(mod.zipFile?.storedName) ||
+    isLocalOfflinePackage(mod.extraZipFile?.storedName);
+
+  if (isLocalMod || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+    try {
+      const updated = await saveOfflineMod({
+        ...mod,
+        disableDownload: nextDisabled,
+      });
+      return { ok: true, mod: updated };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to toggle offline mod download.',
+      };
+    }
+  }
+
+  try {
+    const res = await fetch(`/api/mods/${mod.id}/toggle-download`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      mod?: ModItem;
+      error?: string;
+    };
+    if (!res.ok) {
+      return { ok: false, error: data.error || 'Failed to update download status' };
+    }
+    return { ok: Boolean(data.ok), mod: data.mod, error: data.error };
+  } catch {
+    return { ok: false, error: 'Network error while updating mod download status.' };
+  }
+}
+
 export async function deleteModApi(
   token: string,
   id: number
