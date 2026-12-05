@@ -14,6 +14,7 @@ import {
   formatFileSize,
   getPackageExtension,
   isZipMagicBytes,
+  normalizePackageFilename,
   parseCentralDirectoryEntries,
   recordUniqueDeviceModAction,
   sanitizeZipFilename,
@@ -130,10 +131,20 @@ export async function saveLocalPackageBlob(
   onProgress?: (percent: number) => void
 ): Promise<ZipPackageMeta> {
   onProgress?.(25);
-  const safeName = sanitizeZipFilename(file.name);
+  const normalizedName = normalizePackageFilename(file.name) || file.name;
+  const cleanFile =
+    normalizedName !== file.name
+      ? new File([file], normalizedName, {
+          type:
+            getPackageExtension(normalizedName) === '.xapk'
+              ? 'application/octet-stream'
+              : file.type,
+        })
+      : file;
+  const safeName = sanitizeZipFilename(cleanFile.name);
   const [{ entryCount, entriesPreview }, sha256] = await Promise.all([
-    inspectPackageHeaderInBrowser(file),
-    computeFastFileSha256(file),
+    inspectPackageHeaderInBrowser(cleanFile),
+    computeFastFileSha256(cleanFile),
   ]);
 
   onProgress?.(65);
@@ -145,7 +156,7 @@ export async function saveLocalPackageBlob(
     const store = tx.objectStore(STORE_PACKAGES);
     const record: StoredPackageRecord = {
       id,
-      blob: file,
+      blob: cleanFile,
       filename: safeName,
       savedAt: Date.now(),
     };
@@ -160,8 +171,8 @@ export async function saveLocalPackageBlob(
   return {
     storedName: `local-idb:${id}`,
     originalName: safeName,
-    sizeBytes: file.size,
-    sizeFormatted: formatFileSize(file.size),
+    sizeBytes: cleanFile.size,
+    sizeFormatted: formatFileSize(cleanFile.size),
     entryCount,
     entriesPreview,
     uploadedAt: Date.now(),

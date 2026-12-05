@@ -1,6 +1,6 @@
 import type { DeviceActionLedger, ModItem, ZipPackageMeta } from '../types/mod';
 
-export const MAX_ZIP_UPLOAD_BYTES = 1024 * 1024 * 1024; // 1 GB
+export const MAX_ZIP_UPLOAD_BYTES = 1000 * 1024 * 1024 * 1024; // 1000 GB (Unlimited)
 export const FAST_RAW_UPLOAD_THRESHOLD_BYTES = 16 * 1024 * 1024; // 16 MB single-shot threshold
 export const DEFAULT_ZIP_CHUNK_BYTES = 8 * 1024 * 1024; // 8 MB chunks for parallel upload
 

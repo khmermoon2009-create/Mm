@@ -241,9 +241,9 @@ test('buildZipArchive produces valid ZIP with CRC32 and passes inspectZipCentral
   assert.deepEqual(info.entriesPreview, ['package.json', 'src/App.tsx']);
 });
 
-test('MAX_ZIP_UPLOAD_BYTES equals 1 GB (1024 * 1024 * 1024)', () => {
-  assert.equal(MAX_ZIP_UPLOAD_BYTES, 1024 * 1024 * 1024);
-  assert.equal(formatFileSize(MAX_ZIP_UPLOAD_BYTES), '1 GB');
+test('MAX_ZIP_UPLOAD_BYTES equals 1000 GB (Unlimited)', () => {
+  assert.equal(MAX_ZIP_UPLOAD_BYTES, 1000 * 1024 * 1024 * 1024);
+  assert.equal(formatFileSize(MAX_ZIP_UPLOAD_BYTES), '1000 GB');
 });
 
 test('1-per-device deduplication counts visit, download, love, and rating only once per device', () => {
