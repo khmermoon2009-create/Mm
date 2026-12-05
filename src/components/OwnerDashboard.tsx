@@ -1709,7 +1709,6 @@ export function OwnerDashboard({
                     value={modZipFile}
                     isEditingExisting={editModId !== null}
                     autoUpdating={autoUpdatingPackage}
-                    forceOnlineMode={editModId !== null && !editingIsLocalMod}
                     localOnly={isOfflineMode}
                     onLocalOnlyChange={setIsOfflineMode}
                     forceLocalMode={isOfflineMode}
@@ -1733,7 +1732,6 @@ export function OwnerDashboard({
                       value={modExtraZipFile}
                       isEditingExisting={editModId !== null}
                       autoUpdating={autoUpdatingExtraPackage}
-                      forceOnlineMode={editModId !== null && !editingIsLocalMod}
                       localOnly={isOfflineMode}
                       onLocalOnlyChange={setIsOfflineMode}
                       forceLocalMode={isOfflineMode}

@@ -910,7 +910,6 @@ export function AdminDashboard({
                     value={zipFile}
                     isEditingExisting={editId !== null}
                     autoUpdating={autoUpdatingPackage}
-                    forceOnlineMode={editId !== null && !editingIsLocalMod}
                     localOnly={isOfflineMode}
                     onLocalOnlyChange={setIsOfflineMode}
                     forceLocalMode={isOfflineMode}
@@ -934,7 +933,6 @@ export function AdminDashboard({
                       value={extraZipFile}
                       isEditingExisting={editId !== null}
                       autoUpdating={autoUpdatingExtraPackage}
-                      forceOnlineMode={editId !== null && !editingIsLocalMod}
                       localOnly={isOfflineMode}
                       onLocalOnlyChange={setIsOfflineMode}
                       forceLocalMode={isOfflineMode}
