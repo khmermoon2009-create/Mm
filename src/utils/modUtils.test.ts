@@ -122,13 +122,17 @@ test('sanitizeZipFilename blocks path traversal and preserves .zip/.apk/.xapk/.l
   assert.equal(sanitizeZipFilename('mod.xapk.apk'), 'mod.xapk');
   assert.equal(sanitizeZipFilename('Manok Na Pula v8.XAPK.apk'), 'Manok_Na_Pula_v8.xapk');
   assert.equal(sanitizeZipFilename('mod.xapk.zip'), 'mod.xapk');
+  assert.equal(sanitizeZipFilename('mod.xapk.txt'), 'mod.xapk');
   assert.equal(sanitizeZipFilename('auto_farm_script.LUA'), 'auto_farm_script.lua');
 
   assert.equal(normalizePackageFilename('mod.xapk.apk'), 'mod.xapk');
+  assert.equal(normalizePackageFilename('mod.xapk.txt'), 'mod.xapk');
   assert.equal(getPackageExtension('mod.xapk.apk'), '.xapk');
+  assert.equal(getPackageExtension('mod.xapk.txt'), '.xapk');
   assert.equal(getPackageMimeType('.apk'), 'application/vnd.android.package-archive');
   assert.equal(getPackageMimeType('.xapk'), 'application/octet-stream');
   assert.equal(getPackageMimeType('mod.xapk.apk'), 'application/octet-stream');
+  assert.equal(getPackageMimeType('mod.xapk.txt'), 'application/octet-stream');
   assert.equal(getPackageMimeType('.zip'), 'application/zip');
 });
 

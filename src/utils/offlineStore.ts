@@ -13,6 +13,7 @@ import {
   findZipEocd,
   formatFileSize,
   getPackageExtension,
+  getPackageMimeType,
   isZipMagicBytes,
   normalizePackageFilename,
   parseCentralDirectoryEntries,
@@ -132,14 +133,15 @@ export async function saveLocalPackageBlob(
 ): Promise<ZipPackageMeta> {
   onProgress?.(25);
   const normalizedName = normalizePackageFilename(file.name) || file.name;
+  const normalizedExt = getPackageExtension(normalizedName);
+  const expectedMime = getPackageMimeType(normalizedExt);
+  const needsBinaryMimeFix =
+    normalizedExt === '.xapk'
+      ? file.type !== expectedMime
+      : normalizedExt !== '.lua' && (!file.type || file.type.startsWith('text/'));
   const cleanFile =
-    normalizedName !== file.name
-      ? new File([file], normalizedName, {
-          type:
-            getPackageExtension(normalizedName) === '.xapk'
-              ? 'application/octet-stream'
-              : file.type,
-        })
+    normalizedName !== file.name || needsBinaryMimeFix
+      ? new File([file], normalizedName, { type: expectedMime })
       : file;
   const safeName = sanitizeZipFilename(cleanFile.name);
   const [{ entryCount, entriesPreview }, sha256] = await Promise.all([
@@ -193,7 +195,17 @@ export async function loadLocalPackageBlob(storedName: string): Promise<Blob | n
   });
 
   db.close();
-  return record?.blob || null;
+  if (!record?.blob) return null;
+  const safeName = normalizePackageFilename(record.filename) || record.filename || '';
+  const ext = getPackageExtension(safeName);
+  const expectedMime = getPackageMimeType(ext);
+  if (
+    (ext === '.xapk' && record.blob.type !== expectedMime) ||
+    (ext !== '.lua' && (!record.blob.type || record.blob.type.startsWith('text/')))
+  ) {
+    return record.blob.slice(0, record.blob.size, expectedMime);
+  }
+  return record.blob;
 }
 
 export async function deleteLocalPackageBlob(storedName?: string | null): Promise<void> {
@@ -230,6 +242,15 @@ export async function getCachedDownloadedPackageBlob(
     if (!record?.blob) return null;
     if (expectedSha256 && record.sha256 && record.sha256 !== expectedSha256) {
       return null;
+    }
+    const safeName = normalizePackageFilename(record.filename) || record.filename || '';
+    const ext = getPackageExtension(safeName);
+    const expectedMime = getPackageMimeType(ext);
+    if (
+      (ext === '.xapk' && record.blob.type !== expectedMime) ||
+      (ext !== '.lua' && (!record.blob.type || record.blob.type.startsWith('text/')))
+    ) {
+      return record.blob.slice(0, record.blob.size, expectedMime);
     }
     return record.blob;
   } catch {

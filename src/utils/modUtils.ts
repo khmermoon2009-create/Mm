@@ -71,7 +71,7 @@ export type PackageExtension = '.zip' | '.apk' | '.xapk' | '.lua';
 export function normalizePackageFilename(rawName?: string | null): string {
   const trimmed = (rawName || '').trim();
   if (!trimmed) return '';
-  return trimmed.replace(/\.xapk\.(apk|zip)$/i, '.xapk');
+  return trimmed.replace(/\.xapk(?:\.(?:apk|zip|txt))+$/i, '.xapk');
 }
 
 export function getPackageExtension(filename?: string | null): PackageExtension {
