@@ -44,6 +44,9 @@ interface ZipUploaderProps {
   customPromptSubtitle?: string;
   customButtonLabel?: string;
   hideModeBar?: boolean;
+  localOnly?: boolean;
+  onLocalOnlyChange?: (val: boolean) => void;
+  forceLocalMode?: boolean;
 }
 
 export function ZipUploader({
@@ -59,13 +62,17 @@ export function ZipUploader({
   customPromptSubtitle,
   customButtonLabel,
   hideModeBar = false,
+  localOnly,
+  onLocalOnlyChange,
+  forceLocalMode = false,
 }: ZipUploaderProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [localOnly, setLocalOnly] = useState<boolean>(false);
-  const effectiveLocalOnly = forceOnlineMode ? false : localOnly;
+  const [localOnlyState, setLocalOnlyState] = useState<boolean>(false);
+  const isLocal = localOnly !== undefined ? localOnly : localOnlyState;
+  const effectiveLocalOnly = forceOnlineMode ? false : (forceLocalMode || isLocal);
   const [activeFileName, setActiveFileName] = useState('');
 
   function setUploadingState(next: boolean) {
@@ -280,7 +287,13 @@ export function ZipUploader({
           <button
             type="button"
             onClick={() => {
-              if (!forceOnlineMode) setLocalOnly((v) => !v);
+              if (!forceOnlineMode) {
+                const next = !isLocal;
+                if (localOnly === undefined) {
+                  setLocalOnlyState(next);
+                }
+                onLocalOnlyChange?.(next);
+              }
             }}
             disabled={uploading || forceOnlineMode}
             className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-bold transition whitespace-nowrap ${
@@ -464,10 +477,10 @@ export function ZipUploader({
               <p className="mt-1 text-xs text-[var(--text-muted)]">
                 {customPromptSubtitle ||
                   (effectiveLocalOnly
-                    ? 'Offline device storage only (not visible to internet visitors) · Up to 1 GB'
+                    ? 'Offline device storage only (not visible to internet visitors) · Up to 1000 GB (Unlimited)'
                     : isEditingExisting
                     ? 'Online server upload · Saves into this mod automatically right after upload'
-                    : 'Online server upload via internet · Verified .zip, .apk, .xapk & .lua up to 1 GB')}
+                    : 'Online server upload via internet · Verified .zip, .apk, .xapk & .lua up to 1000 GB (Unlimited)')}
               </p>
 
               <button

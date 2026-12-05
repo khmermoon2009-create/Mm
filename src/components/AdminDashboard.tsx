@@ -143,6 +143,7 @@ export function AdminDashboard({
   const [autoUpdatingPackage, setAutoUpdatingPackage] = useState(false);
   const [autoUpdatingExtraPackage, setAutoUpdatingExtraPackage] = useState(false);
   const [editingIsLocalMod, setEditingIsLocalMod] = useState(false);
+  const [isOfflineMode, setIsOfflineMode] = useState(false);
   const [savingMod, setSavingMod] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -910,6 +911,9 @@ export function AdminDashboard({
                     isEditingExisting={editId !== null}
                     autoUpdating={autoUpdatingPackage}
                     forceOnlineMode={editId !== null && !editingIsLocalMod}
+                    localOnly={isOfflineMode}
+                    onLocalOnlyChange={setIsOfflineMode}
+                    forceLocalMode={isOfflineMode}
                     onUploadingChange={setUploadingPackage}
                     onChange={(uploaded) => {
                       void handleZipPackageChange(uploaded);
@@ -931,7 +935,9 @@ export function AdminDashboard({
                       isEditingExisting={editId !== null}
                       autoUpdating={autoUpdatingExtraPackage}
                       forceOnlineMode={editId !== null && !editingIsLocalMod}
-                      hideModeBar
+                      localOnly={isOfflineMode}
+                      onLocalOnlyChange={setIsOfflineMode}
+                      forceLocalMode={isOfflineMode}
                       acceptExtensions={['.apk', '.xapk']}
                       customPromptTitle="Upload companion .xapk or .apk into this same mod"
                       customPromptSubtitle="Lets players choose between .apk and .xapk in Confirm Download"
