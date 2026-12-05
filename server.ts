@@ -3154,6 +3154,10 @@ async function startServer() {
         res.status(403).json({ error: 'Downloads are temporarily disabled by Owner.' });
         return;
       }
+      if (mod.disableDownload) {
+        res.status(403).json({ error: `Download for "${mod.title}" has been disabled.` });
+        return;
+      }
       const counted = recordUniqueDeviceModAction(ledger, 'download', deviceKey, modId);
       if (counted) {
         db.stats.global_downloads += 1;
