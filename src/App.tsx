@@ -498,11 +498,10 @@ export default function App() {
 
   async function loadStoreData() {
     try {
-      const throwOnOnlineErr = typeof navigator === 'undefined' || navigator.onLine !== false;
       const [cfgRes, modsRes, stRes] = await Promise.allSettled([
         fetchSettings(),
         fetchMods(),
-        fetchStats({ throwOnNetworkError: throwOnOnlineErr }),
+        fetchStats({ throwOnNetworkError: false }),
       ]);
 
       if (cfgRes.status === 'fulfilled') {
@@ -895,7 +894,9 @@ export default function App() {
       modTitle: targetMod?.title || 'Mod',
       userName,
       deviceId,
-      isLocalMod: isLocalOfflinePackage(targetMod?.zipFile?.storedName),
+      isLocalMod:
+        isLocalOfflinePackage(targetMod?.zipFile?.storedName) ||
+        isLocalOfflinePackage(targetMod?.extraZipFile?.storedName),
     });
     if (res.ok && res.counted) {
       applyStatIncrement(id, 'love');
@@ -924,7 +925,9 @@ export default function App() {
       modTitle: targetMod?.title || 'Mod',
       userName,
       deviceId,
-      isLocalMod: isLocalOfflinePackage(targetMod?.zipFile?.storedName),
+      isLocalMod:
+        isLocalOfflinePackage(targetMod?.zipFile?.storedName) ||
+        isLocalOfflinePackage(targetMod?.extraZipFile?.storedName),
     });
     if (res.ok && res.counted) {
       applyStatIncrement(id, 'rating');
