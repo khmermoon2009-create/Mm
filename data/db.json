@@ -108,11 +108,6 @@
     },
     "logs": [
       {
-        "type": "login",
-        "time": "10:08:40 AM",
-        "msg": "Owner signed in (mod@gmail.com)"
-      },
-      {
         "type": "download",
         "time": "10:01:14 AM",
         "msg": "Guest-Andro downloaded \"MOD PULA V8.5 64BIT [ 🔑 No Password ]\""
@@ -405,6 +400,11 @@
       {
         "type": "visit",
         "time": "9:26:39 AM",
+        "msg": "Guest-Andro visited LMOD-FREE"
+      },
+      {
+        "type": "visit",
+        "time": "9:24:15 AM",
         "msg": "Guest-Andro visited LMOD-FREE"
       }
     ],
@@ -1201,7 +1201,7 @@
       "version": "Android 12 (MIUI V14.0.6.0.SJECNXM)",
       "online": true,
       "isBlocked": false,
-      "lastSeen": 1796292519207,
+      "lastSeen": 1796291768354,
       "isOwner": true
     },
     {
