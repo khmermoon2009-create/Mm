@@ -45,6 +45,7 @@ import {
   filterModsByCategory,
   getModPackages,
   getPackageExtension,
+  getPackageMimeType,
   isSafeHttpUrl,
   modMatchesFormatFilter,
   sanitizeZipFilename,
@@ -758,6 +759,10 @@ export default function App() {
   }
 
   function requestDownload(mod: ModItem) {
+    if (mod.disableDownload) {
+      addToast('error', `Download for "${mod.title}" has been disabled.`);
+      return;
+    }
     if (settings && !settings.downloadsEnabled) {
       addToast('error', 'Downloads are temporarily disabled by Owner.');
       return;
@@ -773,6 +778,10 @@ export default function App() {
   }
 
   async function handleDownload(mod: ModItem, preferredFormat?: PackageExtension | null) {
+    if (mod.disableDownload) {
+      addToast('error', `Download for "${mod.title}" has been disabled.`);
+      return;
+    }
     if (settings && !settings.downloadsEnabled) {
       addToast('error', 'Downloads are temporarily disabled by Owner.');
       return;
@@ -830,11 +839,15 @@ export default function App() {
             addToast('error', 'Local offline file was removed from device storage.');
             return;
           }
-          const safeBlob =
-            getPackageExtension(targetFilename) === '.xapk' &&
-            localBlob.type === 'application/vnd.android.package-archive'
-              ? localBlob.slice(0, localBlob.size, 'application/octet-stream')
-              : localBlob;
+          const targetExt = getPackageExtension(targetFilename);
+          const expectedMime = getPackageMimeType(targetExt);
+          const needsBinaryMimeFix =
+            targetExt === '.xapk'
+              ? localBlob.type !== expectedMime
+              : targetExt !== '.lua' && (!localBlob.type || localBlob.type.startsWith('text/'));
+          const safeBlob = needsBinaryMimeFix
+            ? localBlob.slice(0, localBlob.size, expectedMime)
+            : localBlob;
           const blobUrl = URL.createObjectURL(safeBlob);
           downloadBlobUrlRef.current = blobUrl;
           triggerBrowserFileSave(blobUrl, targetFilename);
