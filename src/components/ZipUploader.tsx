@@ -109,7 +109,17 @@ export function ZipUploader({
     setError(null);
 
     const normalizedName = normalizePackageFilename(file.name) || file.name;
-    const lowerName = normalizedName.toLowerCase();
+    const cleanFile =
+      normalizedName !== file.name
+        ? new File([file], normalizedName, {
+            type:
+              normalizedName.toLowerCase().endsWith('.xapk')
+                ? 'application/octet-stream'
+                : file.type,
+          })
+        : file;
+
+    const lowerName = cleanFile.name.toLowerCase();
     const isZip = lowerName.endsWith('.zip');
     const isApk = lowerName.endsWith('.apk');
     const isXapk = lowerName.endsWith('.xapk');
@@ -122,20 +132,20 @@ export function ZipUploader({
       return;
     }
 
-    if (file.size > MAX_ZIP_UPLOAD_BYTES) {
-      setError('File exceeds the 1 GB maximum file size.');
+    if (cleanFile.size > MAX_ZIP_UPLOAD_BYTES) {
+      setError('File exceeds the 1000 GB maximum file size (Unlimited).');
       return;
     }
 
     const minBytes = isLua ? 1 : 22;
-    if (file.size < minBytes) {
+    if (cleanFile.size < minBytes) {
       setError(isLua ? 'Lua script file is empty.' : 'Package file is too small or corrupted.');
       return;
     }
 
     if (isZip || isApk || isXapk) {
       try {
-        const headerBuffer = await file.slice(0, 4).arrayBuffer();
+        const headerBuffer = await cleanFile.slice(0, 4).arrayBuffer();
         const headerBytes = new Uint8Array(headerBuffer);
         if (!isZipMagicBytes(headerBytes)) {
           setError(
@@ -157,19 +167,19 @@ export function ZipUploader({
       effectiveLocalOnly ||
       (!forceOnlineMode && typeof navigator !== 'undefined' && navigator.onLine === false);
 
-    setActiveFileName(normalizedName);
+    setActiveFileName(cleanFile.name);
     setUploadingState(true);
     setProgressInfo({
       percent: 0,
       loadedBytes: 0,
-      totalBytes: file.size,
+      totalBytes: cleanFile.size,
       speedBps: 0,
       etaSec: 0,
       stage: 'uploading',
     });
 
     if (useOfflineMode) {
-      await saveLocallyWithoutInternet(file);
+      await saveLocallyWithoutInternet(cleanFile);
       setUploadingState(false);
       return;
     }
@@ -180,11 +190,11 @@ export function ZipUploader({
 
     const res = await uploadZipWithProgress(
       token,
-      file,
+      cleanFile,
       (info) => {
         setProgressInfo(info);
       },
-      { signal: controller.signal, filename: normalizedName }
+      { signal: controller.signal, filename: cleanFile.name }
     );
 
     if (abortRef.current === controller) {
