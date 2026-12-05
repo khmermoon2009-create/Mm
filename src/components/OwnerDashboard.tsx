@@ -55,6 +55,7 @@ import {
   saveModApi,
   saveSettingsApi,
   toggleBlockUserApi,
+  toggleModDownloadApi,
   updateModPackageApi,
 } from '../services/api';
 import {
@@ -198,6 +199,8 @@ export function OwnerDashboard({
   const [autoUpdatingExtraPackage, setAutoUpdatingExtraPackage] = useState(false);
   const [editingIsLocalMod, setEditingIsLocalMod] = useState(false);
   const [isOfflineMode, setIsOfflineMode] = useState(false);
+  const [modDisableDownload, setModDisableDownload] = useState(false);
+  const [togglingModId, setTogglingModId] = useState<number | null>(null);
   const [savingMod, setSavingMod] = useState(false);
   const [modError, setModError] = useState<string | null>(null);
 
@@ -514,6 +517,7 @@ export function OwnerDashboard({
     setModBadge('NEW');
     setModFeatures('');
     setModYoutube('');
+    setModDisableDownload(false);
     setSourceMode('zip');
     setModZipFile(null);
     setModExtraZipFile(null);
@@ -537,6 +541,7 @@ export function OwnerDashboard({
     setModBadge(mod.badge || 'NEW');
     setModFeatures((mod.features || []).join('\n'));
     setModYoutube(mod.youtubeUrl || '');
+    setModDisableDownload(Boolean(mod.disableDownload));
     if (mod.zipFile || mod.extraZipFile) {
       setSourceMode('zip');
       setModZipFile(mod.zipFile || null);
@@ -691,6 +696,7 @@ export function OwnerDashboard({
       downloadUrl: activeUrl,
       zipFile: activeZip,
       extraZipFile: activeExtraZip,
+      disableDownload: modDisableDownload,
     });
     setSavingMod(false);
 
@@ -703,6 +709,30 @@ export function OwnerDashboard({
     resetModForm();
     await refreshAll();
     onModsChanged();
+  }
+
+  async function handleToggleModDownload(mod: ModItem) {
+    if (togglingModId === mod.id) return;
+    setTogglingModId(mod.id);
+    const res = await toggleModDownloadApi(token, mod);
+    setTogglingModId(null);
+
+    if (res.ok && res.mod) {
+      const updated = res.mod;
+      setMods((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      if (editModId === updated.id) {
+        setModDisableDownload(Boolean(updated.disableDownload));
+      }
+      onNotify(
+        'success',
+        updated.disableDownload
+          ? `Disabled download for "${updated.title}"`
+          : `Enabled download for "${updated.title}"`
+      );
+      onModsChanged();
+    } else {
+      onNotify('error', res.error || 'Failed to update download status.');
+    }
   }
 
   function handleResetStat(
@@ -1915,6 +1945,11 @@ export function OwnerDashboard({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-sm font-bold">{mod.title}</span>
+                        {mod.disableDownload && (
+                          <span className="font-mono-tabular inline-flex items-center rounded border border-red-500/50 bg-red-950/60 px-1.5 py-0.5 text-[10px] font-bold text-red-300">
+                            DL DISABLED
+                          </span>
+                        )}
                         {mod.zipFile || mod.extraZipFile ? (
                           <div className="flex flex-wrap items-center gap-1.5">
                             {mod.zipFile && (
@@ -1946,11 +1981,39 @@ export function OwnerDashboard({
                         <a
                           href={`/api/mods/${mod.id}/download`}
                           aria-label={`Download package for ${mod.title}`}
-                          className="flex h-9 w-9 items-center justify-center rounded-lg border border-red-500/35 bg-red-950/30 text-red-400 hover:bg-[var(--primary)] hover:text-white"
+                          className={`flex h-9 w-9 items-center justify-center rounded-lg border ${
+                            mod.disableDownload
+                              ? 'border-[var(--border)] bg-[var(--surface-elevated)] text-[var(--text-muted)] opacity-50 pointer-events-none'
+                              : 'border-red-500/35 bg-red-950/30 text-red-400 hover:bg-[var(--primary)] hover:text-white'
+                          }`}
                         >
                           <Download className="h-4 w-4" />
                         </a>
                       )}
+                      <label
+                        title={
+                          mod.disableDownload
+                            ? `Enable Download for ${mod.title}`
+                            : `Disable Download for ${mod.title}`
+                        }
+                        className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-elevated)] px-2.5 text-[11px] font-bold transition hover:border-[var(--primary)]"
+                      >
+                        <span className={mod.disableDownload ? 'text-red-400' : 'text-emerald-400'}>
+                          {mod.disableDownload ? 'OFF' : 'ON'}
+                        </span>
+                        <span className="relative inline-flex items-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`Disable Download for ${mod.title}`}
+                            checked={Boolean(mod.disableDownload)}
+                            disabled={togglingModId === mod.id}
+                            onChange={() => void handleToggleModDownload(mod)}
+                            className="peer sr-only"
+                          />
+                          <span className="h-5 w-9 rounded-full border border-[var(--border-strong)] bg-black/60 transition peer-checked:bg-[var(--primary)]" />
+                          <span className="absolute left-0.5 h-3.5 w-3.5 rounded-full bg-white transition peer-checked:translate-x-4" />
+                        </span>
+                      </label>
                       <button
                         type="button"
                         aria-label={`Edit ${mod.title}`}
