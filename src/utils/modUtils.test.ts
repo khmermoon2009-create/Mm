@@ -455,12 +455,18 @@ test('recordOfflineModAction increments downloads, loves, and ratings for local 
     const dl1 = recordOfflineModAction('download', 9001, 'New Offline Mod', 'dev-a', 'Owner');
     const dlDup = recordOfflineModAction('download', 9001, 'New Offline Mod', 'dev-a', 'Owner');
     const love1 = recordOfflineModAction('love', 9001, 'New Offline Mod', 'dev-a', 'Owner');
+    const loveDup = recordOfflineModAction('love', 9001, 'New Offline Mod', 'dev-a', 'Owner');
     const rate1 = recordOfflineModAction('rating', 9001, 'New Offline Mod', 'dev-a', 'Owner');
+    const rateDup = recordOfflineModAction('rating', 9001, 'New Offline Mod', 'dev-a', 'Owner');
+    const dlOtherDev = recordOfflineModAction('download', 9001, 'New Offline Mod', 'dev-b', 'Guest');
 
     assert.equal(dl1.counted, true);
     assert.equal(dlDup.counted, false);
     assert.equal(love1.counted, true);
+    assert.equal(loveDup.counted, false);
     assert.equal(rate1.counted, true);
+    assert.equal(rateDup.counted, false);
+    assert.equal(dlOtherDev.counted, true);
 
     const merged = mergeStatsWithOffline({
       visits: 5,
@@ -473,10 +479,10 @@ test('recordOfflineModAction increments downloads, loves, and ratings for local 
       logs: [{ type: 'visit', time: '12:00:00', msg: 'Owner visited LMOD-FREE' }],
     });
 
-    assert.equal(merged.global_downloads, 11);
+    assert.equal(merged.global_downloads, 12);
     assert.equal(merged.global_loves, 5);
     assert.equal(merged.global_ratings, 4);
-    assert.deepEqual(merged.mods['9001'], { downloads: 1, loves: 1, ratings: 1 });
+    assert.deepEqual(merged.mods['9001'], { downloads: 2, loves: 1, ratings: 1 });
     assert.deepEqual(merged.mods['100'], { downloads: 10, loves: 4, ratings: 3 });
 
     clearOfflineStatsField('global_downloads');
