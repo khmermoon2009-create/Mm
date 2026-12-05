@@ -301,6 +301,7 @@ export async function saveOfflineMod(payload: Partial<ModItem>): Promise<ModItem
     downloadUrl: payload.downloadUrl || '',
     zipFile: payload.zipFile || null,
     extraZipFile: payload.extraZipFile || null,
+    disableDownload: Boolean(payload.disableDownload),
   };
 
   const db = await openOfflineDb();
